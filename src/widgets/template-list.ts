@@ -14,9 +14,14 @@
  *   読んで描画する。structuredContent は search.ts が既に返している
  *   `{ results: [{ id, title, url }] }`。
  *
+ * MCP Apps の初期化（`ui/initialize`）とツール結果の受け取りは `mcp-app-bridge.ts` の
+ * ブリッジが行う（PRJ-3-2694）。`window.openai` があればそちらの値を優先する。
+ *
  * 依存を持たないバニラ JS の単一 HTML。ホスティングは別 CDN を使わず、
  * リソース本文としてそのまま配信する（初期疎通段階のため）。
  */
+import { MCP_APP_BRIDGE_JS } from './mcp-app-bridge';
+
 export const WIDGET_MIME_TYPE = 'text/html;profile=mcp-app';
 
 export const TEMPLATE_LIST_WIDGET_URI = 'ui://widget/template-list.html';
@@ -24,20 +29,39 @@ export const TEMPLATE_LIST_WIDGET_URI = 'ui://widget/template-list.html';
 export const TEMPLATE_LIST_WIDGET_HTML = `<div id="reportflow-templates" style="font-family:system-ui,-apple-system,sans-serif"></div>
 <script>
 (function () {
+${MCP_APP_BRIDGE_JS}
+  var bridge = createMcpAppBridge(window, { name: 'reportflow-template-list', version: '1.0.0' }, 'reportflow-templates');
   // http(s) 以外のスキーム (javascript: 等) を弾いて DOM-based XSS を防ぐ。
   function safeUrl(u) {
     if (typeof u !== 'string') return '#';
     return /^https?:\\/\\//i.test(u) ? u : '#';
   }
+  function viewOf(meta) {
+    if (!meta || typeof meta !== 'object') return null;
+    var m = meta._meta && typeof meta._meta === 'object' ? meta._meta : meta;
+    var v = m['reportflow/view'];
+    return v && typeof v === 'object' ? v : null;
+  }
   function render() {
     var api = window.openai || {};
-    var data = api.toolOutput || {};
+    // structuredContent（toolOutput）が届かず _meta だけが届くことがある（PRJ-3-2707）。
+    // そのときはサーバーが _meta に重ねた同じ内容を使う
+    var data = (api.toolOutput != null ? api.toolOutput : bridge.toolOutput) ||
+      viewOf(api.toolResponseMetadata) || viewOf(bridge.toolResponseMetadata) || {};
     var results = data && Array.isArray(data.results) ? data.results : [];
     var root = document.getElementById('reportflow-templates');
     if (!root) return;
     root.innerHTML = '';
     if (!results.length) {
       root.textContent = '該当するテンプレートが見つかりませんでした。';
+      // ツール結果そのものが届いていないときだけ診断を出す（PRJ-3-2707）
+      if (api.toolOutput == null && bridge.toolOutput == null &&
+        !viewOf(api.toolResponseMetadata) && !viewOf(bridge.toolResponseMetadata)) {
+        var diagEl = document.createElement('div');
+        diagEl.textContent = '診断: ' + bridge.diagnostics() + ' / window.openai=' + (window.openai ? 'あり' : 'なし');
+        diagEl.style.cssText = 'margin-top:6px;font-size:11px;color:#9ca3af;word-break:break-all';
+        root.appendChild(diagEl);
+      }
       return;
     }
     results.forEach(function (r) {
@@ -61,5 +85,7 @@ export const TEMPLATE_LIST_WIDGET_HTML = `<div id="reportflow-templates" style="
   render();
   // Apps SDK はツール出力更新時に openai:set_globals を発火する。
   window.addEventListener('openai:set_globals', render);
+  // MCP Apps はツール結果を ui/notifications/tool-result で届ける
+  bridge.subscribe(render);
 })();
 </script>`;

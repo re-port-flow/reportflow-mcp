@@ -91,12 +91,71 @@ beforeEach(() => {
   });
 });
 
+describe('parseWorkspaceRole のプラン（PRJ-3-2704）', () => {
+  const withPlan = (planType: unknown): Record<string, unknown> => ({
+    ...item(WS, '001'),
+    planType,
+  });
+
+  it.each([
+    [{ planType: '02' }, true],
+    [{ planType: '05' }, true],
+    [{ planType: '01' }, false],
+    [{ planType: '99' }, false],
+    [{}, false],
+    [null, false],
+    ['02', false],
+  ])('planType %o → paidPlan %p', (planType, paidPlan) => {
+    expect(parseWorkspaceRole(listBody([withPlan(planType)]), WS)).toEqual({
+      status: 'resolved',
+      role: 'ADMIN',
+      workspaceId: WS,
+      paidPlan,
+    });
+  });
+
+  it('planType が無い（有効なプラン行が無い）ワークスペースは有料ではない', () => {
+    expect(parseWorkspaceRole(listBody([item(WS, '001')]), WS)).toMatchObject({
+      status: 'resolved',
+      paidPlan: false,
+    });
+  });
+
+  it('有料プランの ADMIN だけが編集の capability を持つ', () => {
+    const paid = capabilitiesFor({
+      status: 'resolved',
+      role: 'ADMIN',
+      workspaceId: WS,
+      paidPlan: true,
+    });
+    expect(paid.has('workspace.design_edit.read')).toBe(true);
+    expect(paid.has('workspace.design_edit.write')).toBe(true);
+    const free = capabilitiesFor({
+      status: 'resolved',
+      role: 'ADMIN',
+      workspaceId: WS,
+      paidPlan: false,
+    });
+    expect(free.has('workspace.design_edit.read')).toBe(false);
+    expect(free.has('workspace.design_edit.write')).toBe(false);
+    // paidPlan の省略は有料ではない（fail-closed）
+    const omitted = capabilitiesFor({
+      status: 'resolved',
+      role: 'ADMIN',
+      workspaceId: WS,
+    });
+    expect(omitted.has('workspace.design_edit.read')).toBe(false);
+  });
+});
+
 describe('parseWorkspaceRole（契約の実行時検証）', () => {
   it('バインド先 1 件 → resolved', () => {
     expect(parseWorkspaceRole(listBody([item(WS, '002')]), WS)).toEqual({
       status: 'resolved',
       role: 'WRITE',
       workspaceId: WS,
+      // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
+      paidPlan: false,
     });
   });
 
@@ -121,6 +180,8 @@ describe('parseWorkspaceRole（契約の実行時検証）', () => {
       status: 'resolved',
       role: 'READ',
       workspaceId: WS,
+      // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
+      paidPlan: false,
     });
   });
 
@@ -170,6 +231,8 @@ describe('parseWorkspaceRole（契約の実行時検証）', () => {
       status: 'resolved',
       role: 'UNKNOWN',
       workspaceId: WS,
+      // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
+      paidPlan: false,
     });
   });
 });
@@ -220,6 +283,8 @@ describe('HTTP モードは stdio のトークンストアへ落ちない', () =
       status: 'resolved',
       role: 'READ',
       workspaceId: WS,
+      // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
+      paidPlan: false,
     });
   });
 
@@ -242,6 +307,8 @@ describe('resolveWorkspaceRole（上流エラーの分類）', () => {
       status: 'resolved',
       role: 'ADMIN',
       workspaceId: WS,
+      // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
+      paidPlan: false,
     });
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
@@ -340,6 +407,8 @@ describe('キャッシュ（ST-1 判断4: 5 分 / token 単位 / 単一フライ
       status: 'resolved',
       role: 'WRITE',
       workspaceId: WS,
+      // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
+      paidPlan: false,
     });
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
@@ -398,6 +467,8 @@ describe('キャッシュ（ST-1 判断4: 5 分 / token 単位 / 単一フライ
         status: 'resolved',
         role: 'ADMIN',
         workspaceId: WS,
+        // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
+        paidPlan: false,
       });
     }
   });
@@ -420,6 +491,7 @@ describe('キャッシュ（ST-1 判断4: 5 分 / token 単位 / 単一フライ
       status: 'resolved',
       role: 'ADMIN',
       workspaceId: WS,
+      paidPlan: false,
     });
   });
 
@@ -577,6 +649,7 @@ describe('キャッシュ（ST-1 判断4: 5 分 / token 単位 / 単一フライ
       status: 'resolved',
       role: 'READ',
       workspaceId: 'ws-2',
+      paidPlan: false,
     });
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
@@ -603,6 +676,7 @@ describe('resolveWorkspaceAuthorization', () => {
       status: 'resolved',
       role: 'READ',
       workspaceId: WS,
+      paidPlan: false,
     });
     expect(capabilities.has('workspace.generate')).toBe(true);
     expect(capabilities.has('workspace.write')).toBe(false);

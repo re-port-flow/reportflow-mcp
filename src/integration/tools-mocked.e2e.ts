@@ -104,6 +104,8 @@ describe('tools/call with mocked fetch (Layer A)', () => {
         .join('');
       expect(text).toContain('テスト請求書');
       expect(text).toContain('design-uuid-001');
+      // PRJ-3-3124: 一覧のあとに進む手順を tools/call の応答まで運ぶ
+      expect(JSON.parse(text).nextStep).toContain('generate_pdf_sync');
     });
   });
 

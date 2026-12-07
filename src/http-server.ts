@@ -13,7 +13,7 @@ import {
   validateHostHeader,
 } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
-import { runWithHttpAuth } from './auth-context.js';
+import { getHttpAuthContext, runWithHttpAuth } from './auth-context.js';
 import { A2A_ENDPOINT_PATH, buildAgentCard } from './a2a/agent-card.js';
 import { handleA2aJsonRpc, type ToolCallOutcome } from './a2a/jsonrpc.js';
 import { interpretMcpToolResponse } from './a2a/mcp-response.js';
@@ -36,6 +36,11 @@ import {
   errorNameOf,
   resolveAccessServiceAuth,
 } from './oauth-upstream.js';
+import {
+  completeAuthorizeScope,
+  completeRegistrationScope,
+  SCOPE_CHALLENGE_PARAM,
+} from './oauth-scopes.js';
 import { createMcpServer } from './server.js';
 import type { WorkspaceAuthorizationResolver } from './tool-guard.js';
 import {
@@ -55,6 +60,7 @@ import {
   FAVICON_SVG,
   FAVICON_SVG_CONTENT_TYPE,
 } from './favicon.js';
+import { widgetsEnabledForHttpRequest } from './widget-publication.js';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const pkg = require('../package.json') as { name: string; version: string };
@@ -230,8 +236,10 @@ const respondForbidden = (res: Response, message: string): void => {
 
 const PROTECTED_METHODS = new Set(['tools/call', 'prompts/get']);
 
+// `scope=` は要求すべき scope をクライアントへ伝える (RFC 6750 §3 / PRJ-3-2694)。
+// 無いと ChatGPT は OIDC の scope だけで認可を取り直し、同じ 401 を繰り返す。
 const wwwAuthenticateHeader = (): string =>
-  `Bearer realm="reportflow-mcp", resource_metadata="${MCP_RESOURCE_URL}/.well-known/oauth-protected-resource"`;
+  `Bearer realm="reportflow-mcp", resource_metadata="${MCP_RESOURCE_URL}/.well-known/oauth-protected-resource", ${SCOPE_CHALLENGE_PARAM}`;
 
 const respondUnauthorized = (
   res: Response,
@@ -709,16 +717,31 @@ export const buildHttpApp = (
   // NOTE: REPORTFLOW_OAUTH_ISSUER_URL が path prefix (/api/v1) を含むため、
   // new URL('/oauth/authorize', issuer) では leading slash で base path が
   // リセットされてしまう。明示的に文字列結合してから URL を作る。
+  //
+  // `scope` が openid / profile だけ (省略・空を含む) のときだけ、足りない
+  // SUPPORTED_SCOPES を補ってから渡す (PRJ-3-2694)。ChatGPT は `openid profile`
+  // だけで来ることがあり、そのままではどのツールも 401 になる。ツール用の scope を
+  // 含む要求は変えない (登録済みの上限を超えさせない)。詳細は oauth-scopes.ts。
   app.get('/authorize', (req: Request, res: Response) => {
     const upstream = new URL(`${REPORTFLOW_OAUTH_ISSUER_URL}/oauth/authorize`);
     Object.entries(req.query).forEach(([key, value]) => {
-      if (typeof value === 'string') upstream.searchParams.set(key, value);
+      if (key === 'scope' && typeof value === 'string') {
+        upstream.searchParams.set(key, completeAuthorizeScope(value) ?? value);
+      } else if (typeof value === 'string')
+        upstream.searchParams.set(key, value);
       else if (Array.isArray(value)) {
         for (const v of value) {
           if (typeof v === 'string') upstream.searchParams.append(key, v);
         }
       }
     });
+    // scope の省略は上流で `openid profile` になるので、省略時も補う。
+    // 配列 (scope=...&scope=...) は上のループでそのまま渡し、上流の判定に任せる。
+    if (req.query['scope'] === undefined) {
+      const completed = completeAuthorizeScope(undefined);
+      if (completed !== undefined)
+        upstream.searchParams.set('scope', completed);
+    }
     res.redirect(302, upstream.toString());
   });
 
@@ -824,7 +847,15 @@ export const buildHttpApp = (
       const result = await callOAuthUpstream({
         endpoint: 'register',
         url: upstream.toString(),
-        body: JSON.stringify((req.body as Record<string, unknown>) ?? {}),
+        // scope は足りない SUPPORTED_SCOPES を補う (PRJ-3-2694)。上流は DCR の
+        // scope をそのクライアントの上限 (allowed_scopes) にするので、省略や
+        // `openid profile` のまま登録すると、/authorize で補った scope が
+        // scope_not_allowed で拒否される。詳細は oauth-scopes.ts。
+        body: JSON.stringify(
+          completeRegistrationScope(
+            (req.body as Record<string, unknown>) ?? {},
+          ),
+        ),
         // RFC 7591 §3.2.1: 登録成功応答は `client_id` を必ず含む。これが
         // 「Access のログイン HTML を DCR JSON と解釈できない」の検出点。
         requiredField: 'client_id',
@@ -925,20 +956,19 @@ export const buildHttpApp = (
   // - 旧仕様 (initialize 系): 既定の legacy: 'stateless' が従来どおりの stateless
   //   idiom (リクエスト毎の server + transport, sessionIdGenerator: undefined) で処理。
   // Apps SDK widget (ui:// リソース + search の outputTemplate) は ChatGPT App 経路
-  // でのみ公開する。ChatGPT App は接続 URL を `?widgets=1` 付きで設定し、claude.ai 等
-  // 汎用クライアントは通常 URL で接続する想定。widgets フラグは factory がリクエスト
-  // URL のクエリから判定する (ステートレス構成では全 POST に同じクエリが乗るため
-  // 判定が安定する)。
+  // でのみ公開する。経路は次のどちらか (PRJ-3-2947)。
+  // - 従来どおり接続 URL の `?widgets=1`（ステートレスなので全 POST に同じクエリが乗る）
+  // - クエリ無しの固定 URL で、上流が受理した Bearer が ChatGPT 宛て（client_id が
+  //   chatgpt-app、または client_platform が chatgpt。PRJ-3-2950: 既存プラグインの DCR 接続）
+  // client_id / client_platform はカタログ選択だけに使う。claude.ai 等は通常 URL + 別 client のまま。
   const mcpHandler = createMcpHandler(
     async (ctx) => {
-      const enableWidgets =
-        ctx.requestInfo != null &&
-        new URL(ctx.requestInfo.url).searchParams.get('widgets') === '1';
+      const requestUrl =
+        ctx.requestInfo != null ? new URL(ctx.requestInfo.url) : null;
       // Slack App は接続 URL を `?slack=1` 付きで設定する (PRJ-3-2563)。
-      // widgets と同じく URL のクエリだけで決め、他のクライアントには出さない。
+      // URL のクエリだけで決め、他のクライアントには出さない。
       const enableSlackBlocks =
-        ctx.requestInfo != null &&
-        new URL(ctx.requestInfo.url).searchParams.get('slack') === '1';
+        requestUrl != null && requestUrl.searchParams.get('slack') === '1';
       // ワークスペース権限をリクエスト単位で解決する (PRJ-3-1584 / ST-3)。
       //
       // factory は `runWithHttpAuth` の AsyncLocalStorage スコープの内側で
@@ -951,12 +981,19 @@ export const buildHttpApp = (
       // `unauthenticated` に落ち、公開ギャラリーツールと静的リソースだけが
       // 見える (ST-1 判断3)。解決結果は 5 分キャッシュされるため、
       // 1 セッション中に上流へ大量の問い合わせが飛ぶことはない。
-      const { capabilities } = await resolveForRequest();
+      const authorization = await resolveForRequest();
+      // client_id / client_platform は、上流が同じ Bearer を受理したときだけ読む。受理前の
+      // claim（不正署名・期限切れ・未認証）では widget を開かない。
+      const enableWidgets = widgetsEnabledForHttpRequest({
+        widgetsQuery: requestUrl?.searchParams.get('widgets') ?? null,
+        upstreamAccepted: authorization.resolution.status === 'resolved',
+        accessToken: getHttpAuthContext()?.accessToken,
+      });
       return createMcpServer({
         mode: 'http',
         enableWidgets,
         enableSlackBlocks,
-        capabilities,
+        capabilities: authorization.capabilities,
         resolveAuthorization: resolveForRequest,
       });
     },

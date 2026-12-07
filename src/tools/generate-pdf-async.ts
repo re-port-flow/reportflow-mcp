@@ -3,11 +3,14 @@ import {
   attachPlanNotice,
   type PlanNoticeResolver,
 } from '../workspace-usage.js';
+import { SAMPLE_GENERATION_POLICY } from './sample-policy.js';
 
 export const generatePdfAsyncTool = {
   name: 'generate_pdf_async',
   description:
-    'designId（テンプレートのID）とパラメータを指定してPDFを非同期で出力します。即座にrequestIdとfiles情報を返します。生成の完了・失敗は get_generation_status で確認でき、PDFのダウンロードはdownload_fileツールを使用してください。\n\n【重要】呼び出し前に必ず get_design_parameters でテンプレートの必要パラメータ構造を確認し、ユーザーから必要な値を聞き出すこと。ユーザーが指定していないパラメータがある場合は、本ツールを呼ぶ前にユーザーに必ず確認すること。プレースホルダー値・架空の値を勝手に生成しないこと。パラメータが一切提供されていない場合も、まずユーザーに値を尋ねること。\n\n【passthrough のプライバシー注意】content.passthrough のトップレベルの文字列/数値の値は出力した PDF の XMP メタデータに埋め込まれ、PDF 受領者や OS のファイル検索 (Spotlight / Windows Search) から閲覧可能になるため、個人情報・機微情報を入れないこと。',
+    'designId（テンプレートのID）とパラメータを指定してPDFを非同期で出力します。即座にrequestIdとfiles情報を返します。生成の完了・失敗は get_generation_status で確認でき、PDFのダウンロードはdownload_fileツールを使用してください。\n\n【重要】呼び出し前に必ず get_design_parameters でテンプレートの必要パラメータ構造を確認すること。' +
+    SAMPLE_GENERATION_POLICY +
+    '\n\n【passthrough のプライバシー注意】content.passthrough のトップレベルの文字列/数値の値は出力した PDF の XMP メタデータに埋め込まれ、PDF 受領者や OS のファイル検索 (Spotlight / Windows Search) から閲覧可能になるため、個人情報・機微情報を入れないこと。',
 };
 
 export type GeneratePdfAsyncInput = {

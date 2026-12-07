@@ -54,14 +54,46 @@ import {
   copyGalleryTemplateInputSchema,
   handleCopyGalleryTemplate,
 } from './tools/copy-gallery-template.js';
-import { SERVER_INSTRUCTIONS } from './instructions.js';
+import {
+  CHATGPT_SERVER_INSTRUCTIONS,
+  SERVER_INSTRUCTIONS,
+} from './instructions.js';
+import { resolvePlanNoticeWithoutUpgrade } from './workspace-usage.js';
+import { stripUpgradePromotionDeep } from './upgrade-promotion.js';
+import { withToolSecuritySchemes } from './oauth-scopes.js';
 import { registerPrompts } from './prompts/index.js';
 import {
   registerResources,
   type RegisteredResourceHandles,
 } from './resources/index.js';
-import { registerWidgetResources } from './resources/widgets.js';
+import {
+  registerDesignEditorWidgetResource,
+  registerWidgetResources,
+} from './resources/widgets.js';
 import { TEMPLATE_LIST_WIDGET_URI } from './widgets/template-list.js';
+import { DESIGN_EDITOR_WIDGET_URI } from './widgets/design-editor.js';
+import {
+  openDesignEditorTool,
+  openDesignEditorInputSchema,
+  handleOpenDesignEditor,
+} from './tools/open-design-editor.js';
+import {
+  createBlankDesignTool,
+  createBlankDesignInputSchema,
+  handleCreateBlankDesign,
+  markRejectedAsNotCreated,
+} from './tools/create-blank-design.js';
+import {
+  previewDesignChangesTool,
+  previewDesignChangesInputSchema,
+  handlePreviewDesignChanges,
+} from './tools/preview-design-changes.js';
+import {
+  applyDesignChangesTool,
+  applyDesignChangesInputSchema,
+  handleApplyDesignChanges,
+} from './tools/apply-design-changes.js';
+import { withErrorView, withViewMeta } from './tools/design-editor-common.js';
 import { resolveDefaultOutputDir, resolveAllowedRoots } from './roots/index.js';
 import {
   telemetryClientFromEnv,
@@ -193,9 +225,9 @@ export type CreateMcpServerOptions = {
    * を公開するか。HTTP モードかつ本フラグが true のときのみ公開する。
    *
    * ChatGPT App 経路でのみ有効化し、claude.ai 等の汎用 MCP クライアントには
-   * widget を一切見せない (claude.ai は通常 URL、ChatGPT App は `?widgets=1`
-   * 付き URL で接続する想定。http-server.ts がクエリから本フラグを決定する)。
-   * 既定は false。
+   * widget を一切見せない。http-server.ts が決める。経路は `?widgets=1`、
+   * または上流が受理した access token が ChatGPT 宛て（`client_id` が `chatgpt-app`、
+   * または `client_platform` が `chatgpt`）の固定 URL（PRJ-3-2947 / PRJ-3-2950）。既定は false。stdio は本フラグを渡しても登録しない。
    */
   enableWidgets?: boolean;
   /**
@@ -255,6 +287,11 @@ export const createMcpServer = (
   const slackToolMeta = enableSlackBlocks
     ? { _meta: { slack: { supportsBlockKit: true } } }
     : {};
+  // ChatGPT App 経路では生成応答の plan ブロックからアップグレードの導線を外す
+  // (PRJ-3-2957。OpenAI Plugin guidelines 5.1)。ほかの経路は既定の resolver。
+  const resolvePlanNotice = enableWidgets
+    ? resolvePlanNoticeWithoutUpgrade
+    : undefined;
   const baseTelemetry = opts.telemetry ?? telemetryClientFromEnv();
   const server = new McpServer(
     {
@@ -284,9 +321,31 @@ export const createMcpServer = (
       // 接続直後の初回行動をクライアント AI に指示する (PRJ-3-1373)。
       // SDK は旧仕様接続の initialize 応答と 2026-07-28 の server/discover の
       // 両方にそのまま載せる (ServerOptions.instructions)。stdio / http 共通。
-      instructions: SERVER_INSTRUCTIONS,
+      // ChatGPT App 経路だけは審査基準に合わせた版を渡す (PRJ-3-2957)。
+      instructions: enableWidgets
+        ? CHATGPT_SERVER_INSTRUCTIONS
+        : SERVER_INSTRUCTIONS,
     },
   );
+
+  // HTTP では全ツールの定義に `_meta.securitySchemes` を付ける (PRJ-3-2694)。
+  // ChatGPT はこれを見て authorize の scope を決める (無いと OIDC の scope だけに
+  // なり、pdf:generate の無い token で全ツールが 401 になる)。登録箇所ごとに
+  // 書くと付け忘れが出るので、registerTool をここで 1 回だけ包む。
+  // stdio は OAuth をクライアントが担わない (authenticate ツール) ので付けない。
+  if (mode === 'http') {
+    const registerTool = server.registerTool.bind(server);
+    server.registerTool = ((
+      name: string,
+      config: { _meta?: Record<string, unknown> },
+      cb: unknown,
+    ) =>
+      (registerTool as (n: string, c: unknown, f: unknown) => unknown)(
+        name,
+        withToolSecuritySchemes(name, config),
+        cb,
+      )) as typeof server.registerTool;
+  }
 
   // `integration.mcp.*` に MCP クライアント種別を付ける (PRJ-3-1438 / ST-1)。
   // **遅延解決にする**: initialize ハンドシェイクはここより後に完了するので、
@@ -386,19 +445,32 @@ export const createMcpServer = (
   const withGuardedTelemetry = <I, R extends GuardedToolResult>(
     toolName: string,
     handler: (input: I) => Promise<R>,
-  ): ((input: I) => Promise<R>) =>
-    withTelemetry(
+  ): ((input: I) => Promise<R>) => {
+    const guarded = guardToolHandler(toolName, handler, {
+      mode,
       telemetry,
-      toolName,
-      guardToolHandler(toolName, handler, {
-        mode,
-        telemetry,
-        onAuthorized: syncCatalog,
-        ...(opts.resolveAuthorization
-          ? { resolve: opts.resolveAuthorization }
-          : {}),
-      }),
-    );
+      onAuthorized: syncCatalog,
+      ...(opts.resolveAuthorization
+        ? { resolve: opts.resolveAuthorization }
+        : {}),
+    });
+    // ChatGPT App 経路では、上流のエラー本文に入ったアップグレードの勧誘文を
+    // ツールの出力から外す (PRJ-3-2957。OpenAI Plugin guidelines 5.1)。全ツールが
+    // ここを通るので 1 箇所で済む。ほかの経路の出力は変えない。
+    // かけるのは上流のエラー本文が入る失敗の結果 (isError) だけ。成功した一覧・
+    // パラメータ・編集中の文言・ファイル名 (利用者のデータ) には触れない (セルフレビューの
+    // 指摘)。get_generation_status は成功の結果に失敗理由が入るので、handler が
+    // error.message / failedFiles[].message の欄だけから外す (omitUpgrade)。
+    const output = enableWidgets
+      ? async (input: I) => {
+          const result = await guarded(input);
+          return result.isError === true
+            ? stripUpgradePromotionDeep(result)
+            : result;
+        }
+      : guarded;
+    return withTelemetry(telemetry, toolName, output);
+  };
 
   // authenticate (OAuth2 PKCE flow — stdio モードのみ提供)
   if (mode === 'stdio') {
@@ -521,7 +593,9 @@ export const createMcpServer = (
           annotations: {
             title: 'Generate PDF (sync)',
             readOnlyHint: false,
-            openWorldHint: false,
+            // url 型パラメータの任意の URL を生成時に取りに行く (content-service
+            // external-image-fetch.ts, PRJ-3-1389) = arbitrary destinations (PRJ-3-2957)
+            openWorldHint: true,
             destructiveHint: false,
             idempotentHint: false,
           },
@@ -548,13 +622,15 @@ export const createMcpServer = (
           annotations: {
             title: 'Generate PDF (sync)',
             readOnlyHint: false,
-            openWorldHint: false,
+            // url 型パラメータの任意の URL を生成時に取りに行く (content-service
+            // external-image-fetch.ts, PRJ-3-1389) = arbitrary destinations (PRJ-3-2957)
+            openWorldHint: true,
             destructiveHint: false,
             idempotentHint: false,
           },
         },
         withGuardedTelemetry(generatePdfSyncTool.name, async (input) =>
-          handleGeneratePdfSync(input, { mode: 'http' }),
+          handleGeneratePdfSync(input, { mode: 'http', resolvePlanNotice }),
         ),
       ),
     );
@@ -699,14 +775,15 @@ export const createMcpServer = (
         annotations: {
           title: 'Generate Multiple PDFs (async)',
           readOnlyHint: false,
-          openWorldHint: false,
+          // generate_pdf_sync と同じ理由 (PRJ-3-2957)
+          openWorldHint: true,
           destructiveHint: false,
           idempotentHint: false,
         },
         ...slackToolMeta,
       },
       withGuardedTelemetry(generatePdfsAsyncTool.name, async (input) =>
-        handleGeneratePdfsAsync(input, { slackCard }),
+        handleGeneratePdfsAsync(input, { slackCard, resolvePlanNotice }),
       ),
     ),
   );
@@ -740,6 +817,8 @@ export const createMcpServer = (
         handleGetGenerationStatus(input, {
           mode,
           slackBlocks: enableSlackBlocks,
+          // ChatGPT App 経路ではアップグレードの案内を伝えさせない (PRJ-3-2957)
+          omitUpgrade: enableWidgets,
         }),
       ),
     ),
@@ -810,9 +889,12 @@ export const createMcpServer = (
           ? { _meta: { 'openai/outputTemplate': TEMPLATE_LIST_WIDGET_URI } }
           : {}),
       },
-      withGuardedTelemetry(searchTool.name, async (input) =>
-        handleSearch(input),
-      ),
+      withGuardedTelemetry(searchTool.name, async (input) => {
+        const result = await handleSearch(input);
+        // ウィジェットには structuredContent が届かないことがあるので、ChatGPT App 経路では
+        // 同じ内容を _meta にも載せる（PRJ-3-2707。widget 無効時は結果を変えない）
+        return enableWidgets ? withViewMeta(result) : result;
+      }),
     ),
   );
 
@@ -920,6 +1002,132 @@ export const createMcpServer = (
     ),
   );
 
+  // ─── ChatGPT 内のデザイン編集 (PRJ-3-2678 / PRJ-3-2679) ─────────────────────
+  // 一次仕様: Notion「ChatGPT内デザイン編集（MCP Apps ウィジェット）一次仕様案」の判断記録
+  // （2026-11-07）: ネイティブ widget ＋「ReportFlow で開く」、AI の変更はプレビューの後に
+  // ユーザーが適用、新ツールは **HTTP の ChatGPT App 経路のときだけ**登録する
+  // （`?widgets=1`、または上流が受理した ChatGPT 宛てトークンの固定 URL。PRJ-3-2947 / PRJ-3-2950）。
+  // stdio と通常の HTTP（claude.ai 等）のツール集合は変えない。
+  if (enableWidgets) {
+    const editorTemplate = {
+      'openai/outputTemplate': DESIGN_EDITOR_WIDGET_URI,
+      // ウィジェットからの callTool を許す（OpenAI 固有の legacy キー）
+      'openai/widgetAccessible': true,
+    };
+    recordTool(
+      openDesignEditorTool.name,
+      server.registerTool(
+        openDesignEditorTool.name,
+        {
+          description: openDesignEditorTool.description,
+          inputSchema: z.object(openDesignEditorInputSchema),
+          annotations: {
+            title: 'Open Template Editor',
+            readOnlyHint: true,
+            openWorldHint: false,
+            destructiveHint: false,
+            idempotentHint: true,
+          },
+          _meta: editorTemplate,
+        },
+        withErrorView(
+          withGuardedTelemetry(openDesignEditorTool.name, async (input) =>
+            handleOpenDesignEditor(input),
+          ),
+        ),
+      ),
+    );
+
+    // 白紙から新しく作る（PRJ-3-3145）。作ったら同じ designId で編集画面を開いて返すので、
+    // 開く処理と同じ widget を描画する。新しいテンプレートを 1 件作る書き込み（既存は変えない）
+    recordTool(
+      createBlankDesignTool.name,
+      server.registerTool(
+        createBlankDesignTool.name,
+        {
+          description: createBlankDesignTool.description,
+          inputSchema: z.object(createBlankDesignInputSchema),
+          annotations: {
+            title: 'Create Blank Template',
+            readOnlyHint: false,
+            openWorldHint: false,
+            // 既存データを変更・削除しない（新規作成のみ）
+            destructiveHint: false,
+            // 同じ requestId の再送は 2 件目を作らないが、requestId を省略した呼び出しは毎回作る
+            idempotentHint: false,
+          },
+          _meta: editorTemplate,
+        },
+        withErrorView(
+          markRejectedAsNotCreated(
+            withGuardedTelemetry(createBlankDesignTool.name, async (input) =>
+              handleCreateBlankDesign(input),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    recordTool(
+      previewDesignChangesTool.name,
+      server.registerTool(
+        previewDesignChangesTool.name,
+        {
+          description: previewDesignChangesTool.description,
+          inputSchema: z.object(previewDesignChangesInputSchema),
+          annotations: {
+            title: 'Preview Template Changes',
+            // 書き込まない（API は適用後の姿をメモリ上で描画するだけ）
+            readOnlyHint: true,
+            openWorldHint: false,
+            destructiveHint: false,
+            idempotentHint: true,
+          },
+          _meta: editorTemplate,
+        },
+        withErrorView(
+          withGuardedTelemetry(previewDesignChangesTool.name, async (input) =>
+            handlePreviewDesignChanges(input),
+          ),
+        ),
+      ),
+    );
+
+    // 反映はウィジェットの「適用」ボタンから呼ぶ（判断 Q2）。モデルには見せない
+    // （MCP Apps の `_meta.ui.visibility`）。ホストがこれを解釈しない場合も、
+    // 書き込みツールとしてホストの確認 UI に掛かり、`expectedRevision` の不一致は API が拒否する。
+    recordTool(
+      applyDesignChangesTool.name,
+      server.registerTool(
+        applyDesignChangesTool.name,
+        {
+          description: applyDesignChangesTool.description,
+          inputSchema: z.object(applyDesignChangesInputSchema),
+          annotations: {
+            title: 'Apply Template Changes',
+            readOnlyHint: false,
+            openWorldHint: false,
+            // 既存のテンプレートの内容を書き換える
+            destructiveHint: true,
+            // 同じ executionId・同じ batch の再送は二重に適用されない
+            idempotentHint: true,
+          },
+          _meta: {
+            'openai/widgetAccessible': true,
+            // モデルから隠す。MCP Apps 標準のキーと、widget 接続と同じく OpenAI 独自の
+            // キーの両方を付ける（どちらを解釈するかはホストの版による。reportflow-mcp#208 の指摘）
+            ui: { visibility: ['app'] },
+            'openai/visibility': 'private',
+          },
+        },
+        withGuardedTelemetry(applyDesignChangesTool.name, async (input) =>
+          // ウィジェットの callTool の結果にも structuredContent が届かないことがある（PRJ-3-2707）
+          withViewMeta(await handleApplyDesignChanges(input)),
+        ),
+      ),
+    );
+  }
+
   // Prompts (recipe cards) & Resources (read-only data) — 各 register 関数が
   // 内部で server.registerPrompt() / server.registerResource() を呼んで
   // capability を自動登録します。
@@ -938,6 +1146,10 @@ export const createMcpServer = (
     resourceHandles.set(
       'template-list-widget',
       registerWidgetResources(server),
+    );
+    resourceHandles.set(
+      'design-editor-widget',
+      registerDesignEditorWidgetResource(server),
     );
   }
 

@@ -42,6 +42,16 @@ In Claude (claude.ai) go to **Settings → Connectors → Add custom connector**
 and paste the URL above. Authentication is handled in-app via OAuth (see
 [Authentication](#authentication)) — nothing to install locally.
 
+ChatGPT's existing plugin cannot change that URL. On the fixed URL, editor
+widgets are also published when the API has accepted the bearer and the
+token was issued to ChatGPT: its `client_id` is `chatgpt-app`, or its
+`client_platform` claim is `chatgpt` (the API sets it only for clients whose
+registered redirect URIs are all ChatGPT connector callbacks, which covers
+the existing plugin's dynamically registered client). `?widgets=1` still
+publishes them. Other clients, a missing `client_id`, and a bearer the API
+rejects do not. These claims only select the catalog: workspace role, plan, and the apply-time
+guards stay as they are. stdio does not publish these widgets.
+
 ### Local server (Claude Desktop / Claude Code / Cursor) — stdio via npx
 
 Add the following to your config file (`.mcp.json`, `claude_desktop_config.json`, `~/.cursor/mcp.json`, etc.):
@@ -66,7 +76,7 @@ Same JSON in `.vscode/mcp.json`.
 ### Requirements
 
 - **Remote**: an MCP client that supports custom HTTP connectors (e.g. claude.ai). No local install.
-- **Local (stdio)**: Node.js 22.23.4 or later in the 22.x line (`engines: ^22.23.4`) and a browser available during the first login. Install a patched Node.js separately; `npx` downloads the MCP package. The minimum patch requirement includes the 2026-10-21 Node.js security fixes.
+- **Local (stdio)**: Node.js 22.23.5 or later in the 22.x line (`engines: ^22.23.5`) and a browser available during the first login. Install a patched Node.js separately; `npx` downloads the MCP package. The minimum patch requirement includes the 2026-11-11 Node.js security fixes.
 - A [Re:port Flow](https://re-port-flow.com) account (either way).
 
 ### Supported protocol revisions
@@ -159,13 +169,23 @@ example `0eUDdgAjNXrrItA2`), not UUIDs.
 > I don't have any templates yet — create an invoice PDF for Acme Corp.
 
 When `list_templates` is empty, the AI searches the public template gallery
-with `search_gallery_templates`, shows you the candidates, copies your pick
-into your workspace with `copy_gallery_template`, and then proceeds with the
-normal flow (`get_design_parameters` → `generate_pdf_sync`). The copy always
-lands in the workspace you selected on the OAuth consent screen — the AI
-cannot target any other workspace.
+with `search_gallery_templates`, copies a template into your workspace with
+`copy_gallery_template`, and then proceeds with the normal flow
+(`get_design_parameters` → `generate_pdf_sync`). When exactly one result fits
+your request, the AI copies it without asking you to pick; when several fit
+about equally, it shows you the candidates and copies your pick. Each copy
+creates one template in your workspace. The copy always lands in the workspace
+you selected on the OAuth consent screen — the AI cannot target any other
+workspace.
 
-If the search finds nothing, the result carries a `templateSite` link to the
+If no template matches every word of a multi-word search (for example
+*technical report*), the result returns the templates that matched only some of
+the words as `partialMatches`, labelled as partial matches, and the AI tells you
+they are partial matches before suggesting one.
+
+If the search finds nothing, the result lists the public templates it scanned
+(`availableTemplates`), and the AI suggests the closest one and copies it only
+after you agree. It also carries a `templateSite` link to the
 [template gallery site](https://templates.re-port-flow.com/templates), where you
 can browse the designs. Share the page URL of the one you like
 (`/templates/{slug}`) and the AI copies it by that slug.
@@ -231,9 +251,13 @@ an `Authorization` header — see
 | `download_file` / `download_zip` | Download artifacts produced by async tools (stdio only). Returns `FILE_NOT_READY` + seconds to wait while the file is still being generated |
 | `suggest_params` | Translate a natural-language brief into a `params` JSON via MCP Sampling (requires a Sampling-capable client) |
 | `search` / `fetch` | ChatGPT connector convention tools (single string argument), **closed-world** (`openWorldHint: false`) — they only read your own workspace's internal template catalog, never the web. `search` resolves templates by name; `fetch` returns a template's parameter schema by id. Thin wrappers over `list_templates` / `get_design_parameters` so ChatGPT (incl. Plus/Pro without Developer Mode) can discover and inspect templates. |
-| `search_gallery_templates` | Search the **public template gallery** (no auth needed) by keyword/category. Returns candidate templates that are *not yet* in your workspace — their `slug` cannot be used for PDF generation until copied. |
+| `search_gallery_templates` | Search the **public template gallery** (no auth needed) by keyword/category. Returns candidate templates that are *not yet* in your workspace — their `slug` cannot be used for PDF generation until copied. The query is split on spaces and each word is matched (case-insensitively) against the title, description, tags and category (the slug is only matched against the whole query); templates matching **every** word are returned in `items` (generic words such as `pdf` or `template` do not have to match). A few English words also match templates listed under another word (`quotation` → Estimate / 見積もり, `resume` → 職務経歴書). When no template matches every word, templates matching only some of the words are returned separately in `partialMatches` (with `matchType: "partial"` and each candidate's `matchedTerms`); they are not counted in `matchedCount`. |
 | `get_gallery_template` | Fetch full details of one public gallery template by `slug` (no auth needed) |
 | `copy_gallery_template` | **Write tool.** Copy a gallery template into the workspace you authorized (the target workspace is fixed by your access token and cannot be passed as an argument). Returns `designId` + `version` ready for `get_design_parameters` / `generate_pdf_sync`. Each call creates a new design — it never reuses a previous copy. |
+| `open_design_editor` | **ChatGPT App only** (remote HTTP with `?widgets=1`, or a token issued to ChatGPT — OAuth client `chatgpt-app` or `client_platform: chatgpt` — on the fixed URL after the API accepts the token), **paid plans only** (not shown to Free workspaces). Opens a template in an in-chat editor widget: preview image, editable text, and an "Open in ReportFlow" link. Read-only. Returns page / object IDs and the `revision` used to plan changes. |
+| `create_blank_design` | **Write tool. ChatGPT App only, paid plans only, editor role or above.** Creates one blank template (name, optional paper size A3 / A4 / A5 / A6 / B3 / B4 / B5 / B6 and orientation; default A4 portrait) in the workspace you authorized, then opens it in the same editor widget as `open_design_editor` so the model can continue with `preview_design_changes`. Use it only when the user explicitly asks for a new template from scratch; no gallery template or existing `designId` is needed. Calls carrying the same `requestId` never create a second template (the tool returns the `requestId` when the outcome is unknown, so a retry reuses it). If only opening the editor fails, the created `designId` is returned to resume with `open_design_editor` instead of creating again. |
+| `preview_design_changes` | **ChatGPT App only, paid plans only.** Renders a proposed batch of design operations *without saving it*, and returns the `baseRevision` it was computed from plus a `proposalToken` that `apply_design_changes` requires. Nothing is written until the user presses "Apply" in the widget. |
+| `apply_design_changes` | **ChatGPT App only, paid plans only, called from the widget's "Apply" button** (hidden from the model via `_meta.ui.visibility: ["app"]`). Writes the previewed batch only: it requires the `proposalToken` returned by `preview_design_changes` (a signature over the design, version, base revision and batch, keyed from the request's access token), so a batch that was not previewed is rejected before the API is called. Requires editor role or above. Rejected with a conflict if the template changed after the preview (`expectedRevision`); retrying with the same `executionId` never applies twice. |
 
 ### Resources (attachable as AI context)
 

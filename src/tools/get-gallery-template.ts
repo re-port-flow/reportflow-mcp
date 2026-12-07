@@ -4,6 +4,7 @@ import {
   GalleryTemplateNotFoundError,
 } from '../gallery-client.js';
 import { HttpError } from '../http.js';
+import { COPY_PERMISSION_NOTE } from './copy-gallery-template.js';
 
 /**
  * 公開テンプレートギャラリーの詳細取得ツール (認証不要)。
@@ -12,7 +13,8 @@ import { HttpError } from '../http.js';
 export const getGalleryTemplateTool = {
   name: 'get_gallery_template',
   description:
-    '公開テンプレートギャラリーのテンプレート詳細を slug で取得します（認証不要）。説明全文・カテゴリ・タグ・サムネイルURL・テンプレート版・複製実績数・作成者名を返します。slug は search_gallery_templates の結果から取得してください。重要: ギャラリーのテンプレートはまだワークスペースにありません。この slug では PDF を出力できないため、使う場合は copy_gallery_template で複製し、返された designId を get_design_parameters / generate_pdf_sync に渡してください。',
+    '公開テンプレートギャラリーのテンプレート詳細を slug で取得します（認証不要）。説明全文・カテゴリ・タグ・サムネイルURL・テンプレート版・複製実績数・作成者名を返します。slug は search_gallery_templates の結果から取得してください。重要: ギャラリーのテンプレートはまだワークスペースにありません。この slug では PDF を出力できないため、使う場合は copy_gallery_template で複製し、返された designId を get_design_parameters / generate_pdf_sync に渡してください。' +
+    COPY_PERMISSION_NOTE,
 };
 
 export const getGalleryTemplateInputSchema = {
@@ -50,6 +52,11 @@ export const handleGetGalleryTemplate = async (
       ownerName: detail.ownerName,
       publishedAt: detail.createdAt,
       updatedAt: detail.updatedAt,
+      // 検索・複製の応答と同じく、次の手順を応答に載せる (PRJ-3-2717)。
+      // 説明文だけに書いておくと、応答を受けた時点で AI が次に何をするかが決まらない。
+      nextStep:
+        'このテンプレートを使う場合は、slug を copy_gallery_template に渡して自分のワークスペースへ複製してください（複製は 1 テンプレートにつき 1 回だけ）。返された designId と version で get_design_parameters → generate_pdf_sync へ進みます。' +
+        COPY_PERMISSION_NOTE,
     };
     return {
       content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],

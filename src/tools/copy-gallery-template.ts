@@ -13,6 +13,24 @@ import { HttpError, WRITE_REJECTED_STATUSES } from '../http.js';
 import type { GalleryCopyObservation } from '../telemetry/gallery-demand.js';
 
 /**
+ * 複製を案内する文に添える権限の注記 (PRJ-3-3124)。
+ *
+ * `copy_gallery_template` は編集者 (WRITE) 以上でないと一覧に出ず、呼んでも
+ * 拒否される（`workspace-permission.ts` の `workspace.write`）。一方、複製を案内する
+ * `list_templates` は閲覧者 (READ) でも、`search_gallery_templates` /
+ * `get_gallery_template` は未認証でも呼べる。注記が無いと、閲覧者の AI は使えないツールを
+ * 案内されたまま止まる。案内する側はすべてこの文を添える。
+ *
+ * 「他のメンバーに頼む」のは認証済みの閲覧者のときだけにする。未認証の stdio でも
+ * copy_gallery_template は一覧に出ない（`resolveStdioCapabilities` が公開ツールだけ返す）
+ * ので、一覧に無いことだけで閲覧者と決めつけず、先に認証を案内する。scope 不足の 403
+ * などの拒否は応答の案内（再認可）に従わせる。閲覧者向けの頼み先は `tool-guard.ts` の
+ * 拒否文（管理者に権限の変更を依頼）とそろえる。
+ */
+export const COPY_PERMISSION_NOTE =
+  '複製には認証済みで、ワークスペースの編集者以上の権限が必要です。copy_gallery_template がツール一覧に無い・拒否されたときは、原因ごとに案内を分けてください。未認証なら、先に認証してください（authenticate ツールがあればそれを呼び、無ければ接続をやり直す）。拒否の応答に再認可や認証の案内があれば、それに従ってください。認証済みで閲覧者の権限のために使えないときだけ、利用者に、編集者以上のメンバーへ複製を依頼するか、管理者に権限の変更を依頼するよう伝えてください。';
+
+/**
  * ギャラリーテンプレートの複製ツール。report-mcp 初の書き込みツール (PRJ-3-1238)。
  *
  * 複製先ワークスペースはアクセストークン JWT の workspace_id（同意画面で

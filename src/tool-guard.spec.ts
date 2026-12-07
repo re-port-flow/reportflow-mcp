@@ -1,5 +1,7 @@
 import {
   denialMessage,
+  isPlanDenial,
+  PLAN_REQUIRED_MESSAGE,
   denialResult,
   guardToolHandler,
   TOOL_DENIED_EVENT,
@@ -117,6 +119,104 @@ describe('denialMessage（原因ごとに文言を分ける）', () => {
       expect(text).not.toContain('contract:');
       expect(text).not.toContain('workspace-not-in-list');
     }
+  });
+});
+
+describe('プランが足りないときの拒否（PRJ-3-2704）', () => {
+  const designDenial = (
+    toolName: string,
+    requiredCapability: ToolDenial['requiredCapability'],
+    resolution: RoleResolution,
+  ): ToolDenial => ({ toolName, requiredCapability, resolution });
+
+  it('無料プランの ADMIN が apply を呼ぶと、ロールではなくプランの文言を出す', () => {
+    const denial = designDenial(
+      'apply_design_changes',
+      'workspace.design_edit.write',
+      {
+        status: 'resolved',
+        role: 'ADMIN',
+        workspaceId: 'ws-1',
+        paidPlan: false,
+      },
+    );
+    expect(isPlanDenial(denial)).toBe(true);
+    const text = denialMessage(denial, 'http');
+    expect(text).toContain('現在のプランでは実行できません');
+    expect(text).toContain(PLAN_REQUIRED_MESSAGE);
+    expect(text).not.toContain('現在のロール');
+  });
+
+  it('プランの文言は使えないことと代わりの手段だけを書き、プラン変更を促さない (PRJ-3-2957)', () => {
+    // ChatGPT 経路専用のツールにだけ出る。OpenAI Plugin guidelines 5.1「must not ...
+    // promote upgrades」。許されるのは今のプランで使えないことの説明まで
+    expect(PLAN_REQUIRED_MESSAGE).toContain(
+      '今のワークスペースのプランでは利用できません',
+    );
+    expect(PLAN_REQUIRED_MESSAGE).toContain(
+      'Re:port Flow のエディタでは編集できます',
+    );
+    expect(PLAN_REQUIRED_MESSAGE).not.toMatch(
+      /変更してください|アップグレード|upgrade/i,
+    );
+  });
+
+  it('無料プランの READ が open を呼んでもプランの文言（READ は参照の前提を持つ）', () => {
+    const denial = designDenial(
+      'open_design_editor',
+      'workspace.design_edit.read',
+      {
+        status: 'resolved',
+        role: 'READ',
+        workspaceId: 'ws-1',
+      },
+    );
+    expect(isPlanDenial(denial)).toBe(true);
+  });
+
+  it('READ が apply を呼ぶのはロールの不足（有料プランでも無料プランでも）', () => {
+    for (const paidPlan of [true, false]) {
+      const denial = designDenial(
+        'apply_design_changes',
+        'workspace.design_edit.write',
+        {
+          status: 'resolved',
+          role: 'READ',
+          workspaceId: 'ws-1',
+          paidPlan,
+        },
+      );
+      expect(isPlanDenial(denial)).toBe(false);
+      expect(denialMessage(denial, 'http')).toContain(
+        '現在のロール: 閲覧者 (READ)',
+      );
+    }
+  });
+
+  it('プランの拒否はテレメトリの reason を plan-required にする', () => {
+    const { client, events } = capturingTelemetry();
+    trackToolDenied(
+      client,
+      designDenial('preview_design_changes', 'workspace.design_edit.read', {
+        status: 'resolved',
+        role: 'WRITE',
+        workspaceId: 'ws-1',
+        paidPlan: false,
+      }),
+    );
+    expect(events[0].properties).toMatchObject({ reason: 'plan-required' });
+  });
+
+  it('解決できていないときはプランの文言にしない（原因が別）', () => {
+    const denial = designDenial(
+      'open_design_editor',
+      'workspace.design_edit.read',
+      {
+        status: 'unavailable',
+        reason: 'upstream-500',
+      },
+    );
+    expect(isPlanDenial(denial)).toBe(false);
   });
 });
 

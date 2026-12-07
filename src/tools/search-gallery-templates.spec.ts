@@ -47,6 +47,14 @@ function parsePayload(result: { content: [{ type: 'text'; text: string }] }) {
     note?: string;
     hint?: string;
     templateSite?: { url: string; message: string };
+    nextStep?: string;
+    availableTemplates?: { slug: string; description: string | null }[];
+    availableTemplatesOmittedCount?: number;
+    matchType?: 'partial';
+    queryTerms?: string[];
+    partialMatches?: { slug: string; matchedTerms: string[] }[];
+    partialMatchedCount?: number;
+    partialMatchesOmittedCount?: number;
   };
 }
 
@@ -142,7 +150,9 @@ describe('handleSearchGalleryTemplates', () => {
     );
   });
 
-  it('ヒットあり: テンプレートサイトの案内は付けず、応答の項目は従来どおり', async () => {
+  // 仕様変更 (PRJ-3-2717): ヒットしたときは複製へ進む nextStep を足した。
+  // テンプレートサイトの案内・0 件用の一覧は付けないことは従来どおり。
+  it('ヒットあり: テンプレートサイトの案内は付けず、複製へ進む nextStep を返す', async () => {
     mockListResponse([galleryItem({ slug: 'invoice-basic', title: '請求書' })]);
 
     const result = await handleSearchGalleryTemplates({ query: '請求' });
@@ -155,7 +165,156 @@ describe('handleSearchGalleryTemplates', () => {
       'remainingCount',
       'scannedCount',
       'totalPublished',
+      'nextStep',
     ]);
+    expect(payload.nextStep).toContain('copy_gallery_template');
+    // 1 件に決まるなら聞き直さない／複製は 1 回だけ、の両方が載っていること
+    expect(payload.nextStep).toContain('聞き直さずに');
+    expect(payload.nextStep).toContain('1 回だけ');
+    // PRJ-3-3124: 閲覧者には複製できないので、権限と頼み方を添える
+    expect(payload.nextStep).toContain('編集者以上の権限が必要');
+    expect(payload.availableTemplates).toBeUndefined();
+  });
+
+  // PRJ-3-2717: 0 件でも走査済みの公開テンプレートを返し、MCP の中で提案できるようにする
+  it('0件: 走査済みの公開テンプレートを availableTemplates と nextStep で返す', async () => {
+    mockListResponse([
+      galleryItem({ slug: '0eUPGyiGX8uzwE8L', title: '請求書' }),
+      galleryItem({ slug: '0eUPHHS3Iejd8Smr', title: '見積もり' }),
+    ]);
+
+    const result = await handleSearchGalleryTemplates({ query: 'legal' });
+
+    const payload = parsePayload(result);
+    expect(payload.matchedCount).toBe(0);
+    expect(payload.returnedCount).toBe(0);
+    expect(payload.items).toEqual([]);
+    expect(payload.availableTemplates?.map((t) => t.slug)).toEqual([
+      '0eUPGyiGX8uzwE8L',
+      '0eUPHHS3Iejd8Smr',
+    ]);
+    // 一致しないものを勝手に複製させない (了承を得る)。近いものが無ければサイトへ
+    expect(payload.nextStep).toContain('了承したら');
+    expect(payload.nextStep).toContain('copy_gallery_template');
+    expect(payload.nextStep).toContain('templateSite');
+    // サイトの案内は残す (追加のみ)
+    expect(payload.templateSite?.url).toBe(
+      'https://templates.re-port-flow.com/templates',
+    );
+  });
+
+  it('0件: availableTemplates は limit で切り詰め、description も一覧と同じく切る', async () => {
+    mockListResponse(
+      Array.from({ length: 5 }, (_, i) =>
+        galleryItem({ slug: `t${i}`, description: 'x'.repeat(250) }),
+      ),
+    );
+
+    const result = await handleSearchGalleryTemplates({
+      query: 'nohit',
+      limit: 3,
+    });
+
+    const payload = parsePayload(result);
+    expect(payload.availableTemplates?.map((t) => t.slug)).toEqual([
+      't0',
+      't1',
+      't2',
+    ]);
+    expect(payload.availableTemplates?.[0].description).toBe(
+      `${'x'.repeat(200)}…`,
+    );
+    // 一致件数は 0 のまま (需要テレメトリの未充足需要を変えない)
+    expect(payload.matchedCount).toBe(0);
+    expect(payload.remainingCount).toBe(0);
+    // 走査は全件で終わっていても (note 無し)、切り詰めたことが応答から読めること
+    // (PR #215 のレビュー指摘。黙ると AI は一覧に無いものを「存在しない」と扱う)
+    expect(payload.note).toBeUndefined();
+    expect(payload.availableTemplatesOmittedCount).toBe(2);
+    expect(payload.nextStep).toContain('先頭 3 件だけ');
+    expect(payload.nextStep).toContain('残り 2 件');
+    expect(payload.nextStep).not.toContain('全件です');
+  });
+
+  // PR #215 のレビュー指摘: limit が上限 50 のときに「limit を増やす」と案内しても結果は変わらない
+  it('0件: limit が上限に達しているときは「limit を増やす」と案内しない', async () => {
+    mockListResponse(
+      Array.from({ length: 60 }, (_, i) => galleryItem({ slug: `t${i}` })),
+    );
+
+    const result = await handleSearchGalleryTemplates({
+      query: 'nohit',
+      limit: 999,
+    });
+
+    const payload = parsePayload(result);
+    expect(payload.availableTemplates).toHaveLength(50);
+    expect(payload.availableTemplatesOmittedCount).toBe(10);
+    expect(payload.nextStep).not.toContain('limit を増やす');
+    expect(payload.nextStep).toContain('limit の上限 50 に達しているため');
+    expect(payload.nextStep).toContain('templateSite');
+  });
+
+  it('0件: limit が上限未満なら「limit を増やす（上限 50）」と案内する', async () => {
+    mockListResponse(
+      Array.from({ length: 5 }, (_, i) => galleryItem({ slug: `t${i}` })),
+    );
+
+    const result = await handleSearchGalleryTemplates({
+      query: 'nohit',
+      limit: 3,
+    });
+
+    expect(parsePayload(result).nextStep).toContain(
+      'limit を増やす（上限 50）か',
+    );
+  });
+
+  it('0件: 切り詰めも絞り込みも無いときは、全件であることを nextStep に書く', async () => {
+    mockListResponse([galleryItem({ slug: 'a' }), galleryItem({ slug: 'b' })]);
+
+    const result = await handleSearchGalleryTemplates({ query: 'nohit' });
+
+    const payload = parsePayload(result);
+    expect(payload.availableTemplatesOmittedCount).toBeUndefined();
+    expect(payload.nextStep).toContain(
+      'この一覧は公開テンプレートの全件です。',
+    );
+  });
+
+  it('0件: category を指定したときは、その category に絞った一覧だと書く', async () => {
+    mockListResponse([galleryItem({ slug: 'a', category: 'invoice' })]);
+
+    const result = await handleSearchGalleryTemplates({
+      query: 'nohit',
+      category: 'invoice',
+    });
+
+    const payload = parsePayload(result);
+    expect(payload.nextStep).toContain('category「invoice」に絞った');
+    expect(payload.nextStep).not.toContain('全件です');
+  });
+
+  it('0件: 走査を打ち切ったときは、全件を走査していないと書く', async () => {
+    mockListResponse([galleryItem({ slug: 'a' })], { total: 500 });
+
+    const result = await handleSearchGalleryTemplates({ query: 'nohit' });
+
+    const payload = parsePayload(result);
+    expect(payload.note).toBeDefined();
+    expect(payload.nextStep).toContain('全件は走査していません');
+    expect(payload.nextStep).not.toContain('全件です');
+  });
+
+  it('0件かつ公開テンプレートも 0 件: availableTemplates と nextStep は付けない', async () => {
+    mockListResponse([]);
+
+    const result = await handleSearchGalleryTemplates({ query: 'nohit' });
+
+    const payload = parsePayload(result);
+    expect(payload.availableTemplates).toBeUndefined();
+    expect(payload.nextStep).toBeUndefined();
+    expect(payload.templateSite).toBeDefined();
   });
 
   it('0件かつ走査打ち切り: 未走査の note とテンプレートサイトの案内を両方返す', async () => {
@@ -1140,6 +1299,545 @@ describe('handleSearchGalleryTemplates の需要テレメトリ', () => {
     const result = await handleSearchGalleryTemplates({ query: '請求' });
 
     expect(result.isError).toBeUndefined();
+    expect(parsePayload(result).matchedCount).toBe(1);
+  });
+});
+
+/**
+ * PRJ-3-2725: matchesQuery の方式を変える前に、現挙動を固定する。
+ *
+ * fixture は本番公開 API（`GET https://re-port-flow.com/api/v1/public/templates?limit=100&sort=popular`、
+ * 2026-11-11 取得、total=8・nextCursor=null）の 8 件を、人気順のまま写したもの。
+ * matchesQuery が見るフィールド（title / description / category / slug / tags）は
+ * 実データと同じ値にしてある。公開テンプレートが増減しても、このテストは
+ * 「2026-11-11 時点の 8 件に対する現在の一致の仕方」を固定するものなので書き換えない。
+ *
+ * 方式（語の分割・同義語・AND/OR）は PR #217 の時点では人の判断待ちで、将来の期待を
+ * `it.todo` で残していた。2026-11-11 に kobori が判断したので、本実装に置き換えた
+ * （下の「PRJ-3-2725 本実装」の describe）。この describe の期待値は変えていない。
+ */
+const PRODUCTION_GALLERY_2026_11_11: GalleryTemplateItem[] = [
+  galleryItem({
+    slug: '0ePwL7h5iCcDd8cM',
+    title: 'Invoice',
+    category: 'sales_transactions',
+    tags: ['Invoice', 'Transaction', 'English'],
+    description:
+      'Free Invoice template in English. Includes line items, amounts, and payment details for overseas clients — duplicate it and generate a PDF invoice right away.',
+  }),
+  galleryItem({
+    slug: '0eUPGyiGX8uzwE8L',
+    title: '請求書',
+    category: 'sales_transactions',
+    tags: ['請求', 'invoice', '取引'],
+    description:
+      '請求書の無料テンプレートです。明細・振込先・支払期限・発行元情報をそろえた書式で、複製するだけで毎月の請求書発行や証跡としてのPDF保存にそのまま使え、体裁の統一にも役立ちます。',
+  }),
+  galleryItem({
+    slug: '0eXMkplQOGAWF0aI',
+    title: 'Estimate',
+    category: 'sales_transactions',
+    tags: ['Estimate', 'English', 'Transaction'],
+    description:
+      'Free Estimate template in English. Includes quantities, unit prices, totals, and a validity date — duplicate it to generate a PDF estimate instantly.',
+  }),
+  galleryItem({
+    slug: '0eUPHHS3Iejd8Smr',
+    title: '見積もり',
+    category: 'sales_transactions',
+    tags: ['見積もり', 'Estimate', '取引'],
+    description:
+      '見積書の無料テンプレートです。品目・数量・単価・合計金額を並べた明細欄と、有効期限・発行元情報を備え、複製すればすぐ商談用の見積書をPDFで作成・提出できます。',
+  }),
+  galleryItem({
+    slug: '0egqH9UdoTVm2dM0',
+    title: 'Monthly Sales Report',
+    category: 'sales_transactions',
+    tags: ['Monthly', 'Sales', 'Report'],
+    description:
+      'Professional monthly sales report template with KPI summaries, revenue charts, profit tracking, and detailed sales breakdowns. Ideal for business reporting.',
+  }),
+  galleryItem({
+    slug: '01KD4H4ERAJVC2EJD66JRN55W2',
+    title: '秘密保持誓約書',
+    category: 'legal',
+    tags: ['誓約書', '秘密保持誓約書'],
+    description:
+      '秘密保持誓約書の無料テンプレートです。取引先や新入社員との秘密保持契約に使える誓約文と署名欄を備え、複製してすぐ自社用に整えたPDFの誓約書を作成できます。',
+  }),
+  galleryItem({
+    slug: '0eiBSHzwjpDUAXsf',
+    title: 'エンジニア向け職務経歴書',
+    category: 'other',
+    tags: [
+      '職務経歴書',
+      'スキルシート',
+      'エンジニア',
+      'IT',
+      'プロジェクト経歴',
+      '転職',
+      'フリーランス',
+      '業務委託',
+    ],
+    description:
+      '職務要約・自己PR・プロジェクトごとの経験を整理できる、エンジニア向けの職務経歴書テンプレート。\n職務経歴は、案件名・期間・使用言語・データベース・ツール・インフラ・役割・チーム人数・業務内容を一覧で記載。技術スキルと担当範囲が伝わりやすく、転職活動やフリーランスの案件応募、業務委託のスキルシートとして活用できます。',
+  }),
+  galleryItem({
+    slug: '01K1X116H10VNP0GD5684VDB3Y',
+    title: '労働者名簿',
+    category: 'hr',
+    tags: ['人事', '労働者名簿'],
+    description:
+      '労働者名簿の無料テンプレートです。氏名・生年月日・住所・雇入日など労働基準法で定める記載項目を備え、複製してすぐ自社用に整えた労働者名簿を作成・管理できます。',
+  }),
+];
+
+describe('PRJ-3-2725: 本番の公開 8 件に対する現挙動の固定（matchesQuery 変更前）', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockFetch.mockReset();
+  });
+
+  const search = async (query: string) => {
+    mockListResponse(PRODUCTION_GALLERY_2026_11_11);
+    const result = await handleSearchGalleryTemplates({ query });
+    expect(result.isError).toBeUndefined();
+    return parsePayload(result);
+  };
+
+  // 方式を変えたあとも、従来当たっていたクエリは同じ件数・同じ順序で当たること
+  // （タスクの「変えないもの」: 呼び出し範囲を狭めない）
+  it.each([
+    ['invoice', ['0ePwL7h5iCcDd8cM', '0eUPGyiGX8uzwE8L']],
+    ['estimate', ['0eXMkplQOGAWF0aI', '0eUPHHS3Iejd8Smr']],
+    ['見積', ['0eUPHHS3Iejd8Smr']],
+    ['report', ['0egqH9UdoTVm2dM0']],
+    ['sales report', ['0egqH9UdoTVm2dM0']],
+    ['請求書', ['0eUPGyiGX8uzwE8L']],
+    ['legal', ['01KD4H4ERAJVC2EJD66JRN55W2']],
+    // 本番で 0 件だった検索のうち、当時は該当テンプレートが未公開だったもの
+    // （2026-11-11 時点の 8 件では当たる。category の文字列 'other' も検索対象）
+    ['職務経歴書', ['0eiBSHzwjpDUAXsf']],
+    ['other', ['0eiBSHzwjpDUAXsf']],
+  ])('"%s" は従来どおり当たる', async (query, slugs) => {
+    const payload = await search(query);
+
+    expect(payload.items.map((i) => i.slug)).toEqual(slugs);
+    expect(payload.matchedCount).toBe(slugs.length);
+    expect(payload.scannedCount).toBe(8);
+    expect(payload.totalPublished).toBe(8);
+    expect(payload.templateSite).toBeUndefined();
+  });
+
+  it('大文字小文字と前後の空白は無視する（trim + 小文字化）', async () => {
+    const lower = await search('invoice');
+    const mixed = await search('  INVOICE ');
+
+    expect(mixed.items.map((i) => i.slug)).toEqual(
+      lower.items.map((i) => i.slug),
+    );
+  });
+
+  // 分類 (c): 該当する内容のテンプレート自体が無い語。方式を変えても当ててはならない
+  it.each(['letter', 'document', 'notes', 'checklist', 'manual'])(
+    '"%s" は 0 件で、hint と templateSite が従来どおり付く',
+    async (query) => {
+      const payload = await search(query);
+
+      expect(payload.items).toEqual([]);
+      expect(payload.matchedCount).toBe(0);
+      expect(payload.hint).toBe(
+        '該当するテンプレートがありませんでした。query を短くする・category を外すなど条件を緩めて再検索してください。',
+      );
+      expect(payload.templateSite?.url).toBe(
+        'https://templates.re-port-flow.com/templates',
+      );
+    },
+  );
+
+  // 分類 (c) だが、語を分割して「一部の語に一致」でも返す方式（OR）にすると
+  // "report" で Monthly Sales Report に当たる。技術報告書の需要に売上報告を返すのは
+  // 無関係な候補なので、方式（人の判断 2）を決めるときの確認材料として現挙動を固定する。
+  it('"technical report" は現状 0 件', async () => {
+    const payload = await search('technical report');
+
+    expect(payload.matchedCount).toBe(0);
+  });
+  // 旧 it.todo を本実装に置き換えた（kobori の判断 2、2026-11-11: 全語一致が無ければ
+  // 一部の語に一致したものを「部分一致」と明示して返す。technical report が
+  // Monthly Sales Report に部分一致で当たることは承知済み）
+  it('"technical report" を Monthly Sales Report と完全一致扱いで返さない（部分一致として別枠で返す）', async () => {
+    const payload = await search('technical report');
+
+    expect(payload.items).toEqual([]);
+    expect(payload.matchedCount).toBe(0);
+    expect(payload.matchType).toBe('partial');
+    expect(payload.queryTerms).toEqual(['technical', 'report']);
+    expect(payload.partialMatches).toEqual([
+      expect.objectContaining({
+        slug: '0egqH9UdoTVm2dM0',
+        matchedTerms: ['report'],
+      }),
+    ]);
+    expect(payload.partialMatchedCount).toBe(1);
+    // 部分一致であることを、AI が利用者へ伝えるよう nextStep に書く
+    expect(payload.nextStep).toContain('部分一致');
+    expect(payload.nextStep).toContain('了承したら');
+    // 0 件時の hint / templateSite は従来どおり（完了済みタスクの責務。変えない）
+    expect(payload.hint).toBe(
+      '該当するテンプレートがありませんでした。query を短くする・category を外すなど条件を緩めて再検索してください。',
+    );
+    expect(payload.templateSite?.url).toBe(
+      'https://templates.re-port-flow.com/templates',
+    );
+  });
+});
+
+describe('PRJ-3-2725 分類 (a): 語の分割・大小・表記ゆれで直る語の現状', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockFetch.mockReset();
+  });
+
+  // 本番 Analytics Engine（integration.mcp.gallery.searched、2026-10-12〜11-11 JST）で
+  // 0 件だった "monthly report"。Monthly Sales Report はタイトル・タグ・説明の
+  // どこにも連続した "monthly report" を持たない。
+  //
+  // 【意図した挙動の変更 / PRJ-3-2725】PR #217 ではクエリを丸ごと includes で照合する
+  // 現挙動として「0 件」を固定していた（望ましい挙動ではないと明記した記録）。
+  // kobori の判断 2（2026-11-11）で語に分けて全語一致を先に返す方式にしたため、
+  // 期待を「当たる」に変え、旧 it.todo をこの it に置き換えた。
+  it('"monthly report" は語の分割で Monthly Sales Report に全語一致で当たる', async () => {
+    mockListResponse(PRODUCTION_GALLERY_2026_11_11);
+
+    const payload = parsePayload(
+      await handleSearchGalleryTemplates({ query: 'monthly report' }),
+    );
+
+    expect(payload.items.map((i) => i.slug)).toEqual(['0egqH9UdoTVm2dM0']);
+    expect(payload.matchedCount).toBe(1);
+    // 全語一致なので部分一致の枠も 0 件時の案内も付かない
+    expect(payload.matchType).toBeUndefined();
+    expect(payload.partialMatches).toBeUndefined();
+    expect(payload.hint).toBeUndefined();
+    expect(payload.templateSite).toBeUndefined();
+    // 語単独でも従来どおり当たる
+    for (const word of ['monthly', 'report']) {
+      mockListResponse(PRODUCTION_GALLERY_2026_11_11);
+      const single = parsePayload(
+        await handleSearchGalleryTemplates({ query: word }),
+      );
+      expect(single.items.map((i) => i.slug)).toEqual(['0egqH9UdoTVm2dM0']);
+    }
+  });
+});
+
+describe('PRJ-3-2725 本実装: 語の分割・同義語・部分一致（本番の公開 8 件）', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockFetch.mockReset();
+  });
+
+  const search = async (query: string, category?: string) => {
+    mockListResponse(
+      category === undefined
+        ? PRODUCTION_GALLERY_2026_11_11
+        : PRODUCTION_GALLERY_2026_11_11.filter((t) => t.category === category),
+    );
+    const result = await handleSearchGalleryTemplates({ query, category });
+    expect(result.isError).toBeUndefined();
+    return parsePayload(result);
+  };
+
+  // 分類 (b)（kobori の判断 1、2026-11-11: MCP 側に小さな対応表を持つ）
+  it.each([
+    ['quotation', ['0eXMkplQOGAWF0aI', '0eUPHHS3Iejd8Smr']],
+    ['Quotation', ['0eXMkplQOGAWF0aI', '0eUPHHS3Iejd8Smr']],
+    ['resume', ['0eiBSHzwjpDUAXsf']],
+  ])(
+    '同義語: "%s" は対応表の語で全語一致として当たる',
+    async (query, slugs) => {
+      const payload = await search(query);
+
+      expect(payload.items.map((i) => i.slug)).toEqual(slugs);
+      expect(payload.matchedCount).toBe(slugs.length);
+      expect(payload.partialMatches).toBeUndefined();
+      expect(payload.templateSite).toBeUndefined();
+    },
+  );
+
+  // PR #219 のレビュー指摘（5 回目）: AI がよく付ける汎用語を足しても全語一致のまま
+  it.each([['resume template'], ['resume pdf'], ['quotation template']])(
+    '汎用語を足した "%s" も全語一致で当たり、matchedCount に数える',
+    async (query) => {
+      const payload = await search(query);
+
+      expect(payload.matchedCount).toBeGreaterThan(0);
+      expect(payload.matchType).toBeUndefined();
+      expect(payload.partialMatches).toBeUndefined();
+    },
+  );
+
+  // PR #219 のレビュー指摘（6 回目）: 短い語を黙って無視しない（需要を「当たった」と記録しない）
+  it('"pr 職務経歴書" は説明の「自己PR」に一致し、職務経歴書に全語一致する', async () => {
+    const payload = await search('pr 職務経歴書');
+
+    expect(payload.items.map((i) => i.slug)).toEqual(['0eiBSHzwjpDUAXsf']);
+  });
+
+  it.each([['hr report'], ['jp invoice'], ['it report']])(
+    '"%s" は短い語を無視して全語一致にはしない（matchedCount は 0）',
+    async (query) => {
+      const payload = await search(query);
+
+      expect(payload.items).toEqual([]);
+      expect(payload.matchedCount).toBe(0);
+    },
+  );
+
+  it('同義語は語ごとに効く: "quotation english" は Estimate だけに全語一致する', async () => {
+    const payload = await search('quotation english');
+
+    expect(payload.items.map((i) => i.slug)).toEqual(['0eXMkplQOGAWF0aI']);
+    expect(payload.partialMatches).toBeUndefined();
+  });
+
+  it('語の区切りは全角空白・連続空白でもよい', async () => {
+    const payload = await search('  monthly\u3000\u3000report ');
+
+    expect(payload.items.map((i) => i.slug)).toEqual(['0egqH9UdoTVm2dM0']);
+  });
+
+  it('全語一致があるときは部分一致を返さない（全語一致を先に返す）', async () => {
+    // "invoice english" は Invoice に全語一致、請求書（tag: invoice）は部分一致
+    const payload = await search('invoice english');
+
+    expect(payload.items.map((i) => i.slug)).toEqual(['0ePwL7h5iCcDd8cM']);
+    expect(payload.matchedCount).toBe(1);
+    expect(payload.matchType).toBeUndefined();
+    expect(payload.partialMatches).toBeUndefined();
+    expect(payload.nextStep).toContain('聞き直さずに');
+  });
+
+  it('部分一致は一致した語の多い順、同数なら人気順で返す', async () => {
+    // estimate は Estimate / 見積もり、english は Invoice / Estimate、foo はどれにも無い
+    // → Estimate（2 語）が先頭、次に人気順で Invoice（1 語）、見積もり（1 語）
+    const payload = await search('estimate english foo');
+
+    expect(payload.items).toEqual([]);
+    expect(payload.matchedCount).toBe(0);
+    expect(
+      payload.partialMatches?.map((p) => [p.slug, p.matchedTerms]),
+    ).toEqual([
+      ['0eXMkplQOGAWF0aI', ['estimate', 'english']],
+      ['0ePwL7h5iCcDd8cM', ['english']],
+      ['0eUPHHS3Iejd8Smr', ['estimate']],
+    ]);
+    expect(payload.partialMatchedCount).toBe(3);
+    expect(payload.partialMatchesOmittedCount).toBeUndefined();
+    // 部分一致の案内と、全体一覧の案内を同時に出さない
+    expect(payload.availableTemplates).toBeUndefined();
+  });
+
+  // PR #219 のレビュー指摘（4 回目）: matchedTerms は一致した語をすべて載せる（queryTerms との
+  // 差が「一致しなかった語」と読まれるため）。順位は汎用語を除いた一致数で決める
+  it('部分一致の matchedTerms は汎用語も載せ、順位は汎用語を数えずに決める', async () => {
+    mockListResponse([
+      galleryItem({ slug: 'a', title: 'Letter' }),
+      galleryItem({
+        slug: 'b',
+        title: 'Contract',
+        description: 'Free PDF template',
+      }),
+    ]);
+
+    const payload = parsePayload(
+      await handleSearchGalleryTemplates({
+        query: 'letter contract pdf template zzz',
+      }),
+    );
+
+    // b は汎用語を含めると 3 語一致だが、根拠に数える語は a と同じ 1 語なので人気順で a が先
+    expect(
+      payload.partialMatches?.map((p) => [p.slug, p.matchedTerms]),
+    ).toEqual([
+      ['a', ['letter']],
+      ['b', ['contract', 'pdf', 'template']],
+    ]);
+  });
+
+  it('部分一致も limit で切り、切った件数を返す', async () => {
+    mockListResponse(PRODUCTION_GALLERY_2026_11_11);
+    const payload = parsePayload(
+      await handleSearchGalleryTemplates({
+        query: 'estimate english foo',
+        limit: 1,
+      }),
+    );
+
+    expect(payload.partialMatches?.map((p) => p.slug)).toEqual([
+      '0eXMkplQOGAWF0aI',
+    ]);
+    expect(payload.partialMatchedCount).toBe(3);
+    expect(payload.partialMatchesOmittedCount).toBe(2);
+    expect(payload.nextStep).toContain('先頭 1 件だけ');
+  });
+
+  it('部分一致の応答はキーの並びを固定する（全語一致の応答には足さない）', async () => {
+    const payload = await search('technical report');
+
+    expect(Object.keys(payload)).toEqual([
+      'items',
+      'returnedCount',
+      'matchedCount',
+      'remainingCount',
+      'scannedCount',
+      'totalPublished',
+      'matchType',
+      'queryTerms',
+      'partialMatches',
+      'partialMatchedCount',
+      'nextStep',
+      'hint',
+      'templateSite',
+    ]);
+  });
+
+  // 分類 (c): 該当テンプレートが無い語。本番の 0 件 28 回のうち (c) の 19 回すべてを
+  // ここと下の category 付きの it.each で覆う。
+  // 対応表・語の分割で無関係な候補を当てないこと（全語一致にも部分一致にもしない）。
+  // "technical report" は判断 2 で部分一致として返すと決めたので、上のテストで別に固定する
+  it.each([
+    ['document'],
+    ['letter'],
+    ['notes'],
+    ['delivery'],
+    ['guide'],
+    ['study guide'],
+    ['real estate'],
+    ['table'],
+    ['presentation'],
+    ['dashboard'],
+    ['checklist'],
+    ['manual'],
+    ['summary'],
+  ])('分類 (c): "%s" は全語一致も部分一致も 0 件', async (query) => {
+    const payload = await search(query);
+
+    expect(payload.items).toEqual([]);
+    expect(payload.matchedCount).toBe(0);
+    expect(payload.partialMatches).toBeUndefined();
+    expect(payload.templateSite).toBeDefined();
+  });
+
+  // 本番で観測した "formal business letter" は category=other 付き（下の it.each）。
+  // category を付けずに検索すると "business" が Monthly Sales Report の説明
+  // （"Ideal for business reporting."）に含まれ、部分一致になる。判断 2 の方式どおり
+  // 全語一致（items / matchedCount）には入らないことを固定する
+  it('"formal business letter"（category なし）は部分一致だけで、全語一致にはしない', async () => {
+    const payload = await search('formal business letter');
+
+    expect(payload.items).toEqual([]);
+    expect(payload.matchedCount).toBe(0);
+    expect(
+      payload.partialMatches?.map((p) => [p.slug, p.matchedTerms]),
+    ).toEqual([['0egqH9UdoTVm2dM0', ['business']]]);
+  });
+
+  // PR #219 のレビュー指摘: `pdf`・`template`・短い語のように説明の大半に出てくる語
+  // だけの一致で、無関係なテンプレートを部分一致にしない。部分一致にしないので、
+  // 0 件時の全体一覧（availableTemplates）は従来どおり返る
+  it.each([
+    ['pdf letter'],
+    ['contract template'],
+    ['a letter'],
+    ['education notes pdf textbook study guide'],
+    // 「の」は日本語の公開テンプレートの説明のほぼすべてに含まれる（PR #219 のレビュー指摘）
+    ['会計 の 報告書'],
+  ])(
+    '汎用語・短い語だけの一致: "%s" は部分一致にせず、availableTemplates を返す',
+    async (query) => {
+      const payload = await search(query);
+
+      expect(payload.items).toEqual([]);
+      expect(payload.matchedCount).toBe(0);
+      expect(payload.partialMatches).toBeUndefined();
+      expect(payload.availableTemplates).toHaveLength(8);
+    },
+  );
+
+  it('検索語が constructor でもエラー応答にしない（対応表の継承プロパティを引かない）', async () => {
+    const onSearched = jest.fn();
+    mockListResponse(PRODUCTION_GALLERY_2026_11_11);
+
+    const result = await handleSearchGalleryTemplates(
+      { query: 'constructor invoice' },
+      { onSearched },
+    );
+
+    expect(result.isError).toBeUndefined();
+    expect(parsePayload(result).partialMatches?.map((p) => p.slug)).toEqual([
+      '0ePwL7h5iCcDd8cM',
+      '0eUPGyiGX8uzwE8L',
+    ]);
+    expect(onSearched.mock.calls[0][0]).toMatchObject({ success: true });
+  });
+
+  // PR #219 のレビュー指摘（8 回目）で名前を実際の挙動に合わせた（pdf は全語一致に必須ではない）
+  it('汎用語を足した "invoice pdf" は、invoice に一致する Invoice と請求書に全語一致する', async () => {
+    const payload = await search('invoice pdf');
+
+    expect(payload.items.map((i) => i.slug)).toEqual([
+      '0ePwL7h5iCcDd8cM',
+      '0eUPGyiGX8uzwE8L',
+    ]);
+  });
+
+  it.each([
+    ['education notes pdf textbook study guide', 'other'],
+    ['formal business letter', 'other'],
+    // 分類 (e): category=other に報告書は無い
+    ['report', 'other'],
+  ])(
+    '分類 (c)(e): "%s"（category=%s）は 0 件のまま',
+    async (query, category) => {
+      const payload = await search(query, category);
+
+      expect(payload.items).toEqual([]);
+      expect(payload.matchedCount).toBe(0);
+      expect(payload.partialMatches).toBeUndefined();
+    },
+  );
+
+  it('テレメトリの matchedCount は全語一致だけを数える（部分一致は未充足需要のまま）', async () => {
+    mockListResponse(PRODUCTION_GALLERY_2026_11_11);
+    const onSearched = jest.fn();
+
+    const result = await handleSearchGalleryTemplates(
+      { query: 'technical report' },
+      { onSearched },
+    );
+
+    expect(parsePayload(result).partialMatches).toHaveLength(1);
+    expect(onSearched).toHaveBeenCalledWith({
+      success: true,
+      query: 'technical report',
+      matchedCount: 0,
+      scannedCount: 8,
+      totalPublished: 8,
+    });
+  });
+
+  it('テレメトリの matchedCount は応答の matchedCount と同じ（全語一致の件数）', async () => {
+    mockListResponse(PRODUCTION_GALLERY_2026_11_11);
+    const onSearched = jest.fn();
+
+    const result = await handleSearchGalleryTemplates(
+      { query: 'monthly report' },
+      { onSearched },
+    );
+
+    expect(onSearched.mock.calls[0][0]).toMatchObject({ matchedCount: 1 });
     expect(parsePayload(result).matchedCount).toBe(1);
   });
 });

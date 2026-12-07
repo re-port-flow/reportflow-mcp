@@ -144,6 +144,14 @@ export type PlanNotice = {
  */
 export type PlanNoticeOptions = {
   excludesPendingJob?: boolean;
+  /**
+   * アップグレードの導線（`upgradeUrl` と「アップグレードはこちら」の文）を付けない。
+   * **ChatGPT App 経路専用** (PRJ-3-2957)。OpenAI の Plugin guidelines 5.1 は
+   * 「Plugins must not display subscription plans, initiate new subscriptions, or
+   * promote upgrades.」とし、許すのは現在のプランで使えないことの説明までなので、
+   * ChatGPT へは使用量の事実だけを返す。claude.ai 等ほかのクライアントは従来どおり。
+   */
+  omitUpgrade?: boolean;
 };
 
 /**
@@ -248,7 +256,8 @@ export const buildPlanNotice = (
     ? usage.planType.trim()
     : undefined;
   const isFree = planType !== undefined && FREE_PLAN_TYPES.has(planType);
-  const upgradeUrl = isFree ? buildPlanPageUrl(workspaceId) : undefined;
+  const upgradeUrl =
+    isFree && !options.omitUpgrade ? buildPlanPageUrl(workspaceId) : undefined;
 
   const base: Omit<PlanNotice, 'message'> = {
     ...(isNonEmptyString(usage.planName)
@@ -338,6 +347,14 @@ export const resolvePlanNotice: PlanNoticeResolver = async (options = {}) =>
       options,
     );
   });
+
+/**
+ * ChatGPT App 経路で使う resolver (PRJ-3-2957)。アップグレードの導線を付けない
+ * ほかは {@link resolvePlanNotice} と同じ（`PlanNoticeOptions.omitUpgrade` 参照）。
+ */
+export const resolvePlanNoticeWithoutUpgrade: PlanNoticeResolver = (
+  options = {},
+) => resolvePlanNotice({ ...options, omitUpgrade: true });
 
 /**
  * 生成ツールの構造化ペイロードへ plan ブロックを足す。取得できなければ**元の

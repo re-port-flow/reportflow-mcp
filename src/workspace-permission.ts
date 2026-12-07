@@ -43,12 +43,20 @@ export type WorkspaceRole = 'ADMIN' | 'WRITE' | 'READ' | 'UNREAD' | 'UNKNOWN';
  *                          取得**（ST-1 判断2: download_* は参照 capability）。
  * - `workspace.generate` : PDF の新規生成（ST-1 判断1 = 案A により READ にも許可）。
  * - `workspace.write`    : ワークスペースにデザインを作る操作（テンプレート複製）。
+ * - `workspace.design_edit.read`  : ChatGPT 内のデザイン編集の参照（開く・プレビュー）。
+ * - `workspace.design_edit.write` : ChatGPT 内のデザイン編集の書き込み（適用と、白紙の作成
+ *                                   `create_blank_design`。PRJ-3-3145）。
+ *   design_edit の 2 つは**有料プランのワークスペースだけ**に付く（PRJ-3-2704）。
+ *   ロールで決まる `workspace.read` / `workspace.write` を持ち、かつ有料プランのとき
+ *   （{@link capabilitiesForRoleAndPlan}）。
  */
 export type WorkspaceCapability =
   | 'public'
   | 'workspace.read'
   | 'workspace.generate'
-  | 'workspace.write';
+  | 'workspace.write'
+  | 'workspace.design_edit.read'
+  | 'workspace.design_edit.write';
 
 /** 認証できていない / ロールを解決できないときに残る capability（fail-closed の底）。 */
 export const PUBLIC_CAPABILITIES: ReadonlySet<WorkspaceCapability> =
@@ -126,6 +134,55 @@ const ROLE_CAPABILITIES: Readonly<
  * 公開ギャラリーツールまで消えて「fail-closed」ではなく「全部壊れる」になる。
  * 型の外から来た値（実行時の契約違反）に対する最後の受け皿。
  */
+/**
+ * 有料プランのコード値（reposts-api `WorkspacePlanType` の FREE '01' 以外:
+ * STANDARD '02' / PREMIUM '03' / ENTERPRISE '04' / PERSONAL '05'）。
+ * 未知の値・欠落は有料に数えない（fail-closed。reposts-api の
+ * `isDesignAgentOpsAllowedByPlan` と同じ判定）。
+ */
+const PAID_PLAN_TYPES: ReadonlySet<string> = new Set(['02', '03', '04', '05']);
+
+/** `GET /workspace/list` の `planType.planType` が有料プランか */
+export const isPaidPlanType = (planType: unknown): boolean =>
+  typeof planType === 'string' && PAID_PLAN_TYPES.has(planType);
+
+/**
+ * 有料プランのときだけ付く capability と、その前提になるロールの capability
+ * （ロールが前提を持たなければ、有料プランでも付けない）。
+ */
+const PAID_PLAN_CAPABILITIES: ReadonlyArray<
+  [WorkspaceCapability, WorkspaceCapability]
+> = [
+  ['workspace.design_edit.read', 'workspace.read'],
+  ['workspace.design_edit.write', 'workspace.write'],
+];
+
+/** 有料プランで解放される capability か（拒否の文言を出し分けるため） */
+export const isPaidPlanCapability = (
+  capability: WorkspaceCapability,
+): boolean => PAID_PLAN_CAPABILITIES.some(([paid]) => paid === capability);
+
+/** 有料プランの capability の前提になるロールの capability */
+export const roleCapabilityFor = (
+  capability: WorkspaceCapability,
+): WorkspaceCapability =>
+  PAID_PLAN_CAPABILITIES.find(([paid]) => paid === capability)?.[1] ??
+  capability;
+
+/** ロールとプランが持つ capability 集合（PRJ-3-2704） */
+export const capabilitiesForRoleAndPlan = (
+  role: WorkspaceRole,
+  paidPlan: boolean,
+): ReadonlySet<WorkspaceCapability> => {
+  const base = capabilitiesForRole(role);
+  if (!paidPlan) return base;
+  const out = new Set<WorkspaceCapability>(base);
+  for (const [paid, needs] of PAID_PLAN_CAPABILITIES) {
+    if (base.has(needs)) out.add(paid);
+  }
+  return out;
+};
+
 export const capabilitiesForRole = (
   role: WorkspaceRole,
 ): ReadonlySet<WorkspaceCapability> =>
@@ -171,8 +228,17 @@ export const TOOL_CAPABILITIES: Readonly<Record<string, WorkspaceCapability>> =
     generate_pdf_async: 'workspace.generate',
     generate_pdfs_sync: 'workspace.generate',
     generate_pdfs_async: 'workspace.generate',
-    // ワークスペースへデザインを 1 件作る（唯一の書き込みツール）。
+    // ワークスペースへデザインを 1 件作る。
     copy_gallery_template: 'workspace.write',
+    // ChatGPT 内のデザイン編集（PRJ-3-2679。HTTP の ChatGPT App 経路のときだけ登録する）。
+    // 有料プランだけ（PRJ-3-2704。API 側も agent-ops で同じプランを検査する）。
+    // 開く・変更案のプレビューは書き込まないので参照（API 側も READ 以上）。
+    open_design_editor: 'workspace.design_edit.read',
+    // 白紙のテンプレートを 1 件作る（PRJ-3-3145。API 側も agent-ops の apply と同じ WRITE 以上・有料プラン）
+    create_blank_design: 'workspace.design_edit.write',
+    preview_design_changes: 'workspace.design_edit.read',
+    // 変更の反映（API 側も WRITE 以上を適用直前に再検査する）。
+    apply_design_changes: 'workspace.design_edit.write',
   };
 
 /**
@@ -189,6 +255,8 @@ export const RESOURCE_CAPABILITIES: Readonly<
   errors: 'public',
   'server-info': 'public',
   'template-list-widget': 'public',
+  // 静的 HTML。データはツール結果からだけ受け取る（PRJ-3-2679）
+  'design-editor-widget': 'public',
 };
 
 /** 表に無いツール名を登録した / 呼び出したことを示すプログラミングエラー。 */

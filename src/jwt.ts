@@ -1,14 +1,26 @@
 // アクセストークン (JWT) の payload 読み出し。
 //
 // 署名は検証しない。トークンは Re:port Flow の認可サーバーが発行し、実際の
-// 検証は上流 API 側で行われる。ここが読むのは workspace_id のような
-// 表示・計測目的のクレームだけなので、壊れたトークンは null に落とす。
+// 検証は上流 API 側で行われる。壊れたトークンは null に落とす。
+//
+// `workspace_id` は表示・計測に使う。`client_id` / `client_platform` は widget
+// カタログの選択にだけ使うが、上流がその Bearer を受理したあとでなければ読まない
+// （`widget-publication.ts`）。どちらの claim も、この関数が返した時点では
+// 未検証なので、認可の判断には使わない。
 //
 // auth.ts と telemetry/workspace.ts の両方から使うため独立モジュールに置く
 // （auth.ts に置くと telemetry → auth → telemetry の循環 import になる）。
 
 export type JwtPayload = {
   workspace_id?: string;
+  /** RFC 9068。発行側は authorization_code / refresh_token の access token に載せる。 */
+  client_id?: string;
+  /**
+   * reposts-api が、登録済み redirect_uri がすべて ChatGPT のコネクタのコールバックの
+   * クライアントにだけ載せる（PRJ-3-2950。reposts-api `oauth-client-platform.ts`）。
+   * ChatGPT の既存プラグイン（DCR 登録）を client ID を変えずに識別するため。
+   */
+  client_platform?: string;
 };
 
 export const decodeJwtPayload = (jwt: string): JwtPayload | null => {

@@ -47,6 +47,13 @@ describe('handleGetGalleryTemplate', () => {
       ownerName: 'Re:port Flow 公式',
       publishedAt: '2026-03-21T14:13:02.000Z',
     });
+    // PRJ-3-2717: 次の手順 (複製 → パラメータ取得 → 出力) を応答に載せる
+    expect(payload.nextStep).toEqual(
+      expect.stringContaining('copy_gallery_template'),
+    );
+    expect(payload.nextStep).toEqual(expect.stringContaining('1 回だけ'));
+    // PRJ-3-3124: 閲覧者には複製できないので、権限と頼み方を添える
+    expect(payload.nextStep).toContain('編集者以上の権限が必要');
     // 公開 API を認証ヘッダなしで呼ぶ / slug は URL エンコードされる
     const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
     expect(url).toContain('/public/templates/invoice-basic');
@@ -55,9 +62,7 @@ describe('handleGetGalleryTemplate', () => {
     ).toBeUndefined();
     // PublicController 配下は VerifyVersion ガードの対象外。不要なヘッダーを
     // 増やさない (PRJ-3-1245 で複製 API にだけ app-key を足した)
-    expect(
-      (init.headers as Record<string, string>)['app-key'],
-    ).toBeUndefined();
+    expect((init.headers as Record<string, string>)['app-key']).toBeUndefined();
   });
 
   it('異常系: JSON 404 は「見つからない」+ 検索やり直しの誘導を返す', async () => {
@@ -71,9 +76,7 @@ describe('handleGetGalleryTemplate', () => {
     const result = await handleGetGalleryTemplate({ slug: 'nope' });
 
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain(
-      'slug="nope" が見つかりません',
-    );
+    expect(result.content[0].text).toContain('slug="nope" が見つかりません');
     expect(result.content[0].text).toContain('search_gallery_templates');
   });
 

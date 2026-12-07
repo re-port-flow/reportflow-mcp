@@ -5,6 +5,7 @@ import {
   buildPlanPageUrl,
   getFileUsage,
   resolvePlanNotice,
+  resolvePlanNoticeWithoutUpgrade,
   type FileUsageResponse,
 } from './workspace-usage';
 import { getAuthWorkspaceId } from './auth';
@@ -106,6 +107,40 @@ describe('buildPlanNotice', () => {
     });
     expect(notice?.message).toContain('http://localhost:3000/ws-1/plan');
     expect(notice?.message).toContain('残り 2 ページ');
+  });
+
+  // ChatGPT App 経路 (PRJ-3-2957): OpenAI Plugin guidelines 5.1 は
+  // 「promote upgrades」を禁じるので、無料プランでも事実だけを返す。
+  it.each([
+    ['planType=01', usage()],
+    [
+      'planType=FREE リテラル',
+      usage({ planType: 'FREE', limit: null, remaining: null, percentage: 0 }),
+    ],
+  ])(
+    'omitUpgrade (%s): 無料でも URL とアップグレードの文を付けない',
+    (_label, u) => {
+      const notice = buildPlanNotice(u, 'ws-1', { omitUpgrade: true });
+
+      expect(notice?.upgradeUrl).toBeUndefined();
+      expect(notice?.message).not.toContain('アップグレード');
+      expect(notice?.message).not.toContain('/plan');
+      expect(notice?.message).not.toContain('http');
+      // 使用量の事実は残す
+      expect(notice?.message).toContain('今月の出力ページ数');
+      expect(notice?.monthlyUsedPages).toBe(8);
+    },
+  );
+
+  it('omitUpgrade と excludesPendingJob は両立する', () => {
+    const notice = buildPlanNotice(usage(), 'ws-1', {
+      omitUpgrade: true,
+      excludesPendingJob: true,
+    });
+
+    expect(notice?.upgradeUrl).toBeUndefined();
+    expect(notice?.excludesPendingJob).toBe(true);
+    expect(notice?.message).toContain('まだ含まれていません');
   });
 
   // 上流の used / limit はファイル本数ではなくページ数の合計
@@ -286,6 +321,21 @@ describe('resolvePlanNotice', () => {
       monthlyUsedPages: 8,
       upgradeUrl: 'http://localhost:3000/ws-1/plan',
     });
+  });
+
+  it('resolvePlanNoticeWithoutUpgrade: 無料でも upgradeUrl を付けず、渡したオプションは保つ (PRJ-3-2957)', async () => {
+    mockedGetAuthWorkspaceId.mockResolvedValue('ws-1');
+    mockJsonResponse(usage());
+
+    const notice = await resolvePlanNoticeWithoutUpgrade({
+      excludesPendingJob: true,
+    });
+    expect(notice).toMatchObject({
+      monthlyUsedPages: 8,
+      excludesPendingJob: true,
+    });
+    expect(notice?.upgradeUrl).toBeUndefined();
+    expect(notice?.message).not.toContain('アップグレード');
   });
 
   it('ワークスペースが解決できなければ undefined (問い合わせもしない)', async () => {

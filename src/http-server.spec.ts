@@ -388,6 +388,76 @@ describe('http-server', () => {
       expect(loc).toContain('client_id=claude-ai-mcp');
       expect(loc).toContain('state=st-1');
     });
+
+    // PRJ-3-2694: ChatGPT は `openid profile` だけで来る (2026-11-08 stg 実測)。
+    // そのまま渡すと pdf:generate の無い token になり全ツールが 401 になる。
+    it('ChatGPT の scope=openid profile に足りない scope を補って上流へ渡す', async () => {
+      const res = await request(app)
+        .get('/authorize')
+        .query({
+          response_type: 'code',
+          client_id: 'dcr-chatgpt',
+          redirect_uri: 'https://chatgpt.com/connector/oauth/abc',
+          scope: 'openid profile',
+          code_challenge: 'abc',
+          code_challenge_method: 'S256',
+          resource: `${MCP_RESOURCE_URL}/mcp`,
+        })
+        .expect(302);
+      const upstream = new URL(res.headers.location);
+      expect(upstream.searchParams.get('scope')).toBe(
+        'openid profile designs:write pdf:generate',
+      );
+      // scope 以外は変えない
+      expect(upstream.searchParams.get('client_id')).toBe('dcr-chatgpt');
+      expect(upstream.searchParams.get('redirect_uri')).toBe(
+        'https://chatgpt.com/connector/oauth/abc',
+      );
+      expect(upstream.searchParams.get('code_challenge')).toBe('abc');
+      expect(upstream.searchParams.getAll('resource')).toEqual([
+        `${MCP_RESOURCE_URL}/mcp`,
+      ]);
+    });
+
+    it('pdf:generate を持つ要求は designs:write を足さずにそのまま渡す（登録済みの上限を超えさせない）', async () => {
+      const res = await request(app)
+        .get('/authorize')
+        .query({ scope: 'openid profile pdf:generate' })
+        .expect(302);
+      expect(new URL(res.headers.location).searchParams.get('scope')).toBe(
+        'openid profile pdf:generate',
+      );
+    });
+
+    it('designs:write を持つ要求も pdf:generate を足さずにそのまま渡す', async () => {
+      const res = await request(app)
+        .get('/authorize')
+        .query({ scope: 'openid profile designs:write' })
+        .expect(302);
+      expect(new URL(res.headers.location).searchParams.get('scope')).toBe(
+        'openid profile designs:write',
+      );
+    });
+
+    it('Claude が送る全 scope はそのまま渡す', async () => {
+      const res = await request(app)
+        .get('/authorize')
+        .query({ scope: 'openid profile designs:write pdf:generate' })
+        .expect(302);
+      expect(new URL(res.headers.location).searchParams.get('scope')).toBe(
+        'openid profile designs:write pdf:generate',
+      );
+    });
+
+    it('scope が無いときも全 scope を付ける（上流は省略を openid profile と読む）', async () => {
+      const res = await request(app)
+        .get('/authorize')
+        .query({ client_id: 'x' })
+        .expect(302);
+      expect(
+        new URL(res.headers.location).searchParams.getAll('scope'),
+      ).toEqual(['openid profile designs:write pdf:generate']);
+    });
   });
 
   describe('POST /token (OAuth token proxy)', () => {
@@ -650,6 +720,36 @@ describe('http-server', () => {
       expect(res.headers['cache-control']).toBe('no-store');
       expect(res.headers['pragma']).toBe('no-cache');
     });
+
+    // PRJ-3-2694: 上流は DCR の scope をクライアントの上限 (allowed_scopes) にする。
+    // 省略・openid profile のまま登録すると、/authorize で補った scope が
+    // scope_not_allowed (400) になる。
+    it.each([
+      ['scope 省略', undefined],
+      ['openid profile だけ', 'openid profile'],
+    ])(
+      '%s の登録は足りない scope を補って上流へ渡す',
+      async (_label, scope) => {
+        fetchMock.mockResolvedValue({
+          status: 201,
+          body: bodyOf(JSON.stringify({ client_id: 'dcr-x' })),
+          headers: new Headers({ 'content-type': 'application/json' }),
+        });
+        const registration: Record<string, unknown> = {
+          client_name: 'ChatGPT',
+          redirect_uris: ['https://chatgpt.com/connector/oauth/abc'],
+          ...(scope === undefined ? {} : { scope }),
+        };
+        await request(app).post('/register').send(registration).expect(201);
+        const sent = JSON.parse(
+          (fetchMock.mock.calls[0][1] as { body: string }).body,
+        ) as Record<string, unknown>;
+        expect(sent).toEqual({
+          ...registration,
+          scope: 'openid profile designs:write pdf:generate',
+        });
+      },
+    );
 
     it('upstream 通信失敗時は 502 + server_error', async () => {
       fetchMock.mockRejectedValue(new Error('upstream down'));
@@ -1433,6 +1533,10 @@ describe('http-server', () => {
         '/.well-known/oauth-protected-resource',
       );
       expect(res.body.error).toBe('invalid_token');
+      // PRJ-3-2694: 要求すべき scope を challenge で伝える
+      expect(res.headers['www-authenticate']).toContain(
+        'scope="openid profile designs:write pdf:generate"',
+      );
     });
 
     it('保護対象メソッドを Bearer 有りで叩くと 401 にはならない (上流処理は別問題)', async () => {
