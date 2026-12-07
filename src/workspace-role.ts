@@ -31,7 +31,8 @@ import { getAppKey, getMainApiBaseUrl } from './gallery-client.js';
 import { fetchJson, HttpError } from './http.js';
 import { decodeJwtPayload } from './jwt.js';
 import {
-  capabilitiesForRole,
+  capabilitiesForRoleAndPlan,
+  isPaidPlanType,
   PUBLIC_CAPABILITIES,
   roleFromAuthTypeCode,
   type WorkspaceCapability,
@@ -95,7 +96,16 @@ const MAX_CACHE_ENTRIES = 500;
  * - `unavailable`     : 5xx / 429 / timeout / 契約外レスポンス。**権限の問題ではない**。
  */
 export type RoleResolution =
-  | { status: 'resolved'; role: WorkspaceRole; workspaceId: string }
+  | {
+      status: 'resolved';
+      role: WorkspaceRole;
+      workspaceId: string;
+      /**
+       * ワークスペースが有料プランか（PRJ-3-2704。`planType.planType` が FREE 以外）。
+       * 省略は「有料ではない」（fail-closed）。
+       */
+      paidPlan?: boolean;
+    }
   | { status: 'unauthenticated'; reason: string }
   | { status: 'forbidden'; reason: string }
   | { status: 'unavailable'; reason: string };
@@ -168,6 +178,8 @@ const bearerTokenOf = (headers: Record<string, string>): string | undefined => {
 type WorkspaceListItem = {
   workspaceId?: unknown;
   memberAuth?: { authTypeCode?: unknown } | null;
+  /** 現在の有効プラン（有効なプラン行が無ければ省略される） */
+  planType?: { planType?: unknown } | null;
 };
 
 /**
@@ -226,10 +238,17 @@ export const parseWorkspaceRole = (
   // 契約外のコード (未知ロール) はここでは `resolved` として返す。上流は正しく
   // 応答しており、読めた値がこちらの知らないロールだった、という別の事実だから。
   // capability 側で `UNKNOWN` → public のみに落とす。
+  // プランは「読めなければ有料ではない」に倒す（ロールと違い、欠落は契約上ありうる:
+  // 有効なプラン行が無いワークスペースでは planType が省略される）
+  const planType = matched[0].planType;
   return {
     status: 'resolved',
     role: roleFromAuthTypeCode(raw),
     workspaceId,
+    paidPlan:
+      planType !== null &&
+      typeof planType === 'object' &&
+      isPaidPlanType(planType.planType),
   };
 };
 
@@ -383,7 +402,7 @@ export const capabilitiesFor = (
   resolution: RoleResolution,
 ): ReadonlySet<WorkspaceCapability> =>
   resolution.status === 'resolved'
-    ? capabilitiesForRole(resolution.role)
+    ? capabilitiesForRoleAndPlan(resolution.role, resolution.paidPlan === true)
     : PUBLIC_CAPABILITIES;
 
 /**

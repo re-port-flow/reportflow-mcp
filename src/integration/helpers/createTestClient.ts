@@ -1,7 +1,7 @@
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { createMcpServer } from '../../server';
 import {
-  capabilitiesForRole,
+  capabilitiesForRoleAndPlan,
   type WorkspaceRole,
 } from '../../workspace-permission';
 import {
@@ -21,12 +21,17 @@ export type TestClientHandle = {
  * `unauthenticated` (= public のみ) に落ちる。ロール別のカタログと call ガードを
  * 検証するには、**カタログの初期状態と call ガードの両方**へ同じ答えを渡す必要が
  * あるので、ここで 1 つにまとめる。
+ *
+ * `paidPlan` は既定で true（有料プラン。PRJ-3-2704 で有料プラン限定になった
+ * ChatGPT 内のデザイン編集のツールも含めて、従来どおり全ツールが見える状態）。
+ * 無料プランの振る舞いを確かめるテストだけ false を渡す。
  */
 export const fixedAuthorization = (
   role: WorkspaceRole,
+  paidPlan = true,
 ): WorkspaceAuthorization => ({
-  capabilities: capabilitiesForRole(role),
-  resolution: { status: 'resolved', role, workspaceId: 'ws-e2e' },
+  capabilities: capabilitiesForRoleAndPlan(role, paidPlan),
+  resolution: { status: 'resolved', role, workspaceId: 'ws-e2e', paidPlan },
 });
 
 /**

@@ -1,6 +1,8 @@
 import {
   applyCapabilities,
   capabilitiesForRole,
+  capabilitiesForRoleAndPlan,
+  isPaidPlanType,
   PUBLIC_CAPABILITIES,
   requiredCapabilityForResource,
   requiredCapabilityForTool,
@@ -41,12 +43,15 @@ describe('roleFromAuthTypeCode', () => {
   // `Object.prototype` 由来のキーで「未知は UNKNOWN」が崩れないこと。
   // 素の索引参照だと `constructor` は `Object` 関数を返し `?? 'UNKNOWN'` を
   // 素通りする（CodeRabbit の指摘で発見・再現確認済み）。
-  it.each(['constructor', 'toString', 'valueOf', '__proto__', 'hasOwnProperty'])(
-    'プロトタイプ継承キー "%s" も UNKNOWN',
-    (code) => {
-      expect(roleFromAuthTypeCode(code)).toBe('UNKNOWN');
-    },
-  );
+  it.each([
+    'constructor',
+    'toString',
+    'valueOf',
+    '__proto__',
+    'hasOwnProperty',
+  ])('プロトタイプ継承キー "%s" も UNKNOWN', (code) => {
+    expect(roleFromAuthTypeCode(code)).toBe('UNKNOWN');
+  });
 
   it.each<[string, unknown]>([
     ['キー欠落', undefined],
@@ -122,9 +127,67 @@ describe('capabilitiesForRole（ST-1 確定マトリクス）', () => {
   });
 });
 
+describe('ChatGPT 内のデザイン編集は有料プランだけ (PRJ-3-2704)', () => {
+  // 仕様変更 (PRJ-3-3145): 白紙作成の create_blank_design も編集の書き込みとして有料プランだけ
+  const DESIGN_EDIT_TOOLS = [
+    'apply_design_changes',
+    'create_blank_design',
+    'open_design_editor',
+    'preview_design_changes',
+  ];
+  const toolsFor = (role: WorkspaceRole, paidPlan: boolean): string[] => {
+    const granted = capabilitiesForRoleAndPlan(role, paidPlan);
+    return Object.keys(TOOL_CAPABILITIES)
+      .filter((name) => granted.has(requiredCapabilityForTool(name)))
+      .sort();
+  };
+
+  it.each(['ADMIN', 'WRITE', 'READ'] as const)(
+    '無料プランの %s には編集の 4 ツールが出ない（ほかのツールはロールどおり）',
+    (role) => {
+      const free = toolsFor(role, false);
+      for (const name of DESIGN_EDIT_TOOLS) expect(free).not.toContain(name);
+      const paid = toolsFor(role, true);
+      expect(free).toEqual(paid.filter((n) => !DESIGN_EDIT_TOOLS.includes(n)));
+    },
+  );
+
+  it('有料プランでもロールの前提は外さない（READ は適用できない、UNREAD は何もできない）', () => {
+    expect(toolsFor('READ', true)).toEqual(
+      expect.arrayContaining(['open_design_editor', 'preview_design_changes']),
+    );
+    expect(toolsFor('READ', true)).not.toContain('apply_design_changes');
+    for (const role of ['UNREAD', 'UNKNOWN'] as const) {
+      for (const name of DESIGN_EDIT_TOOLS) {
+        expect(toolsFor(role, true)).not.toContain(name);
+      }
+    }
+  });
+
+  it.each([
+    ['01', false],
+    ['02', true],
+    ['03', true],
+    ['04', true],
+    ['05', true],
+    ['99', false],
+    ['', false],
+    [null, false],
+    [undefined, false],
+    [2, false],
+  ])(
+    'isPaidPlanType(%p) は %p（未知の値は有料に数えない）',
+    (planType, paid) => {
+      expect(isPaidPlanType(planType)).toBe(paid);
+    },
+  );
+});
+
 describe('ツール別の可視集合（role → 許可ツール名）', () => {
-  const toolsFor = (role: WorkspaceRole): string[] => {
-    const granted = capabilitiesForRole(role);
+  // 仕様変更 (PRJ-3-2704): ChatGPT 内のデザイン編集のツールは有料プランだけ（PRJ-3-3145 で 4 ツール）。
+  // 既定は有料プラン（従来どおり全ツール）。無料プランは下の describe で確かめる
+  const toolsFor = (role: WorkspaceRole, paidPlan = true): string[] => {
+    const granted = capabilitiesForRoleAndPlan(role, paidPlan);
     return Object.keys(TOOL_CAPABILITIES)
       .filter((name) => granted.has(requiredCapabilityForTool(name)))
       .sort();
@@ -149,19 +212,29 @@ describe('ツール別の可視集合（role → 許可ツール名）', () => {
     'list_templates',
     'search',
     'suggest_params',
+    // 仕様変更 (PRJ-3-2679): ChatGPT 内編集の読み取り 2 ツール（書き込まない）
+    'open_design_editor',
+    'preview_design_changes',
   ].sort();
 
   // 仕様変更 (PRJ-3-2018): get_generation_status を追加して 15 → 16
-  it('ADMIN / WRITE は全 16 ツール', () => {
+  // 仕様変更 (PRJ-3-2679): ChatGPT 内編集の 3 ツールを追加して 16 → 19
+  // （登録は HTTP の ChatGPT App 経路（`?widgets=1` または受理済みの ChatGPT 宛てトークン（`chatgpt-app` / `client_platform: chatgpt`））のときだけ。表は経路によらず 1 つ）
+  // 仕様変更 (PRJ-3-3145): 白紙作成の create_blank_design を追加して 19 → 20
+  it('ADMIN / WRITE は全 20 ツール', () => {
     const all = Object.keys(TOOL_CAPABILITIES).sort();
-    expect(all).toHaveLength(16);
+    expect(all).toHaveLength(20);
     expect(toolsFor('ADMIN')).toEqual(all);
     expect(toolsFor('WRITE')).toEqual(all);
   });
 
-  it('READ は copy_gallery_template だけが欠ける', () => {
+  // 仕様変更 (PRJ-3-2679): 書き込み capability のツールが apply_design_changes で 2 つになった
+  // 仕様変更 (PRJ-3-3145): 書き込みの create_blank_design も READ には出ない
+  it('READ は書き込みの copy_gallery_template・apply_design_changes・create_blank_design だけが欠ける', () => {
     expect(toolsFor('READ')).toEqual(READ_TOOLS);
     expect(toolsFor('READ')).not.toContain('copy_gallery_template');
+    expect(toolsFor('READ')).not.toContain('apply_design_changes');
+    expect(toolsFor('READ')).not.toContain('create_blank_design');
   });
 
   it.each(['UNREAD', 'UNKNOWN'] as const)(

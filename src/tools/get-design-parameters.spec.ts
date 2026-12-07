@@ -1,4 +1,7 @@
-import { getDesignParametersTool, handleGetDesignParameters } from './get-design-parameters';
+import {
+  getDesignParametersTool,
+  handleGetDesignParameters,
+} from './get-design-parameters';
 
 jest.mock('../auth', () => ({
   requestWithAuth: jest.fn((fn: (h: Record<string, string>) => unknown) =>
@@ -23,10 +26,16 @@ describe('handleGetDesignParameters', () => {
   beforeEach(() => jest.clearAllMocks());
 
   it('正常系: パラメータ構造を返す', async () => {
-    const mockData = { name: 'string', amount: 'number', items: [{ itemName: 'string', price: 'number' }] };
+    const mockData = {
+      name: 'string',
+      amount: 'number',
+      items: [{ itemName: 'string', price: 'number' }],
+    };
     mockJsonResponse(mockData);
 
-    const result = await handleGetDesignParameters({ designId: 'test-design-id' });
+    const result = await handleGetDesignParameters({
+      designId: 'test-design-id',
+    });
 
     expect(result.isError).toBeUndefined();
     expect(JSON.parse(result.content[0].text)).toEqual(mockData);
@@ -36,7 +45,10 @@ describe('handleGetDesignParameters', () => {
     const mockData = { title: 'string' };
     mockJsonResponse(mockData);
 
-    const result = await handleGetDesignParameters({ designId: 'test-design-id', version: 2 });
+    const result = await handleGetDesignParameters({
+      designId: 'test-design-id',
+      version: 2,
+    });
 
     expect(result.isError).toBeUndefined();
     expect(mockFetch.mock.calls[0][0]).toContain('version=2');
@@ -63,7 +75,11 @@ describe('handleGetDesignParameters', () => {
 
 describe('getDesignParametersTool の説明（PRJ-3-1878）', () => {
   it('label は表示名で、params のキーには name を使うよう明示する', () => {
-    expect(getDesignParametersTool.description).toContain('label は画面に出す表示名');
-    expect(getDesignParametersTool.description).toContain('params のキーには必ず name を使って');
+    expect(getDesignParametersTool.description).toContain(
+      'label は画面に出す表示名',
+    );
+    expect(getDesignParametersTool.description).toContain(
+      'params のキーには必ず name を使って',
+    );
   });
 });

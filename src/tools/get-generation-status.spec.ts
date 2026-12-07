@@ -690,3 +690,255 @@ describe('get_generation_status: プラン以外の失敗ファイルには、�
     },
   );
 });
+
+// PRJ-3-2957: ChatGPT App 経路 (omitUpgrade) ではアップグレードの勧めを伝えさせない。
+// OpenAI Plugin guidelines 5.1「must not ... promote upgrades」。上流のエラー本文には
+// 「Upgrade your plan ...」が入るので本文はそのまま伝えさせず、理由（今のプランで
+// 使えないことの説明。5.1 が許す）だけを伝えさせる。既定（ほかの経路）の文言は変えない。
+describe('get_generation_status: omitUpgrade (PRJ-3-2957)', () => {
+  beforeEach(() => jest.clearAllMocks());
+  const HINT = 'アップグレードの案内があれば含めてください';
+
+  const cases = [
+    [
+      'failed（上位が PLAN 系）',
+      {
+        requestId: 'r',
+        status: 'failed',
+        files: [],
+        error: { code: 'PLAN_PAGE_LIMIT_EXCEEDED', message: 'limit' },
+      },
+    ],
+    [
+      'failed（ファイル側が PLAN 系）',
+      {
+        requestId: 'r',
+        status: 'failed',
+        files: [],
+        failedFiles: [
+          { fileName: 'a', code: 'PLAN_PAGE_LIMIT_EXCEEDED', message: 'x' },
+        ],
+        error: { code: 'FILE_GENERATION_FAILED', message: 'All failed' },
+      },
+    ],
+    [
+      'completed の一部失敗（ファイル側が PLAN 系だけ）',
+      {
+        requestId: 'r',
+        status: 'completed',
+        files: [{ fileId: 'f1', fileName: 'ok.pdf' }],
+        failedFiles: [
+          { fileName: 'a', code: 'PLAN_PAGE_LIMIT_EXCEEDED', message: 'x' },
+        ],
+      },
+    ],
+    [
+      'completed の一部失敗（上位だけ PLAN 系）',
+      {
+        requestId: 'r',
+        status: 'completed',
+        files: [{ fileId: 'f1', fileName: 'ok.pdf' }],
+        failedFiles: [{ fileName: 'b', code: 'INVALID_PARAMS', message: 'y' }],
+        error: { code: 'PLAN_PAGE_LIMIT_EXCEEDED', message: 'limit' },
+      },
+    ],
+  ] as const;
+
+  it.each(cases)('%s: 既定は案内を付ける', async (_l, body) => {
+    mockFetch.mockResolvedValue(jsonRes(body));
+    const result = await handleGetGenerationStatus(
+      { requestId: 'r' },
+      { mode: 'http' },
+    );
+    expect(result.content[0].text).toContain(HINT);
+    expect(result.content[0].text).not.toMatch(/\{(RELAY|ALSO_TOP|UPGRADE)\}/);
+  });
+
+  it('上位とファイル側の両方が PLAN 系: omitUpgrade では上位の案内も勧めを伝えさせない', async () => {
+    mockFetch.mockResolvedValue(
+      jsonRes({
+        requestId: 'r',
+        status: 'failed',
+        files: [],
+        failedFiles: [
+          { fileName: 'a', code: 'PLAN_PAGE_LIMIT_EXCEEDED', message: 'x' },
+        ],
+        error: { code: 'PLAN_PAGE_LIMIT_EXCEEDED', message: 'limit' },
+      }),
+    );
+    const omitted = (
+      await handleGetGenerationStatus(
+        { requestId: 'r' },
+        { mode: 'http', omitUpgrade: true },
+      )
+    ).content[0].text;
+    expect(omitted).toContain('上位の error.message に理由があれば');
+    expect(omitted).not.toContain('案内があれば');
+    const normal = (
+      await handleGetGenerationStatus({ requestId: 'r' }, { mode: 'http' })
+    ).content[0].text;
+    expect(normal).toContain('上位の error.message にも案内があれば');
+  });
+
+  it.each(cases)(
+    '%s: omitUpgrade では本文をそのまま伝えさせず、理由だけを伝えさせる',
+    async (_l, body) => {
+      mockFetch.mockResolvedValue(jsonRes(body));
+      const result = await handleGetGenerationStatus(
+        { requestId: 'r' },
+        { mode: 'http', omitUpgrade: true },
+      );
+      const text = result.content[0].text;
+      expect(text).not.toContain(HINT);
+      expect(text).not.toContain('そのまま利用者に伝えて');
+      expect(text).not.toMatch(/\{(RELAY|ALSO_TOP|UPGRADE)\}/);
+      // 上流の本文には勧誘の文が入るので、理由だけを伝えさせ、勧めは伝えさせない
+      expect(text).toContain('理由');
+      expect(text).toContain(
+        'アップグレードや購入の勧めが含まれていても、それは伝えないでください',
+      );
+      expect(text).toContain('再生成しても解消しない');
+    },
+  );
+
+  it('PLAN 系とそれ以外の混在（一部失敗）: 既定の文言は変えず、omitUpgrade では理由だけを伝えさせる', async () => {
+    const body = {
+      requestId: 'r',
+      status: 'completed',
+      files: [{ fileId: 'f1', fileName: 'ok.pdf' }],
+      failedFiles: [
+        { fileName: 'a', code: 'PLAN_PAGE_LIMIT_EXCEEDED', message: 'x' },
+        { fileName: 'b', code: 'INVALID_PARAMS', message: 'y' },
+      ],
+    };
+    mockFetch.mockResolvedValue(jsonRes(body));
+    const normal = (
+      await handleGetGenerationStatus({ requestId: 'r' }, { mode: 'http' })
+    ).content[0].text;
+    // PRJ-3-2957 以前と同じ文言
+    expect(normal).toContain(
+      '再生成しても解消しないため message を利用者に伝えてください。',
+    );
+    expect(normal).not.toMatch(/\{(RELAY|RELAY_SHORT|ALSO_TOP)\}/);
+
+    mockFetch.mockResolvedValue(jsonRes(body));
+    const omitted = (
+      await handleGetGenerationStatus(
+        { requestId: 'r' },
+        { mode: 'http', omitUpgrade: true },
+      )
+    ).content[0].text;
+    expect(omitted).toContain('message の理由');
+    expect(omitted).toContain('それは伝えないでください');
+    expect(omitted).not.toMatch(/\{(RELAY|RELAY_SHORT|ALSO_TOP)\}/);
+  });
+
+  // 差し込み口の置き換えは自前の案内文だけにかける。本文に今ある差し込み口
+  // ({RELAY} / {RELAY_SHORT} / {ALSO_TOP}) を入れて、そのまま残ることで確かめる
+  // (PR #232 のレビュー指摘: 無い差し込み口では回帰を検知できない)。
+  // 勧誘文の除去は差し込み口の置き換えとは別で、omitUpgrade のとき失敗理由の欄にだけ
+  // かける (下の「失敗理由の欄の勧誘文」の describe)。
+  it.each([true, false])(
+    'サーバーが返した error.message の差し込み口は置き換えない (omitUpgrade=%s)',
+    async (omitUpgrade) => {
+      mockFetch.mockResolvedValue(
+        jsonRes({
+          requestId: 'r',
+          status: 'failed',
+          files: [],
+          error: {
+            code: 'PLAN_PAGE_LIMIT_EXCEEDED',
+            message:
+              'Monthly page limit reached {RELAY} {RELAY_SHORT} {ALSO_TOP}',
+          },
+        }),
+      );
+      const result = await handleGetGenerationStatus(
+        { requestId: 'r' },
+        { mode: 'http', omitUpgrade },
+      );
+      expect(result.content[0].text).toContain(
+        'PLAN_PAGE_LIMIT_EXCEEDED: Monthly page limit reached {RELAY} {RELAY_SHORT} {ALSO_TOP}',
+      );
+    },
+  );
+});
+
+// PRJ-3-2957: ChatGPT App 経路 (omitUpgrade) では、上流の勧誘文を失敗理由の欄からだけ外す。
+// 利用者が付けたファイル名は、同じ形の文字列でも変えない (セルフレビューの指摘)。
+describe('get_generation_status: 失敗理由の欄の勧誘文 (PRJ-3-2957)', () => {
+  beforeEach(() => jest.clearAllMocks());
+  const body = {
+    requestId: 'r',
+    status: 'completed',
+    files: [
+      {
+        fileId: 'f1',
+        fileName: 'プランをアップグレードするか、検討する資料.pdf',
+        downloadPath: '/v1/x',
+      },
+    ],
+    failedFiles: [
+      {
+        fileName: 'プランをアップグレードするか、比較表',
+        code: 'PLAN_PAGE_LIMIT_EXCEEDED',
+        message:
+          'Monthly page limit reached (10 pages). Upgrade your plan or wait until next month.',
+      },
+    ],
+    error: {
+      code: 'PLAN_PAGE_LIMIT_EXCEEDED',
+      message:
+        '今月の出力ページ数の上限（10ページ）に達しました。プランをアップグレードするか、翌月までお待ちください。',
+    },
+  };
+
+  it('omitUpgrade: error.message と failedFiles[].message だけから外し、ファイル名は変えない', async () => {
+    mockFetch.mockResolvedValue(jsonRes(body));
+    const text = (
+      await handleGetGenerationStatus(
+        { requestId: 'r' },
+        { mode: 'http', omitUpgrade: true },
+      )
+    ).content[0].text;
+    const payload = payloadOf(text) as typeof body;
+    expect(payload.error.message).toBe(
+      '今月の出力ページ数の上限（10ページ）に達しました。翌月までお待ちください。',
+    );
+    expect(payload.failedFiles[0].message).toBe(
+      'Monthly page limit reached (10 pages). Wait until next month.',
+    );
+    expect(payload.failedFiles[0].fileName).toBe(
+      'プランをアップグレードするか、比較表',
+    );
+    expect(payload.files[0].fileName).toBe(
+      'プランをアップグレードするか、検討する資料.pdf',
+    );
+  });
+
+  it('既定 (ほかの経路) は本文のまま返す', async () => {
+    mockFetch.mockResolvedValue(jsonRes(body));
+    const text = (
+      await handleGetGenerationStatus({ requestId: 'r' }, { mode: 'http' })
+    ).content[0].text;
+    const payload = payloadOf(text) as typeof body;
+    expect(payload).toMatchObject(body);
+  });
+
+  it('omitUpgrade: 契約外の形 (message が文字列でない・null 要素) でも落ちない', async () => {
+    mockFetch.mockResolvedValue(
+      jsonRes({
+        requestId: 'r',
+        status: 'failed',
+        files: [],
+        failedFiles: [null, { fileName: 'a', code: 'X', message: 42 }],
+        error: { code: 'X', message: null },
+      }),
+    );
+    const result = await handleGetGenerationStatus(
+      { requestId: 'r' },
+      { mode: 'http', omitUpgrade: true },
+    );
+    expect(result.isError).toBeUndefined();
+  });
+});

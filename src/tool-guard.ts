@@ -16,7 +16,10 @@
 
 import type { TelemetryClient } from './telemetry/index.js';
 import {
+  capabilitiesForRole,
+  isPaidPlanCapability,
   requiredCapabilityForTool,
+  roleCapabilityFor,
   type WorkspaceCapability,
   type WorkspaceRole,
 } from './workspace-permission.js';
@@ -30,9 +33,17 @@ import {
 /** 拒否イベント名 (`integration.mcp.invoked` とは別に、拒否だけを数えられるように)。 */
 export const TOOL_DENIED_EVENT = 'integration.mcp.tool_denied';
 
+/**
+ * ツール応答の content の 1 要素（MCP の TextContent / ImageContent）。
+ * 画像は編集のプレビュー（PRJ-3-2678）をモデルに見せるときに使う。
+ */
+export type ToolContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string };
+
 /** ツール応答の最小形 (各ツールの戻り値はこれを満たす)。 */
 export type GuardedToolResult = {
-  content: Array<{ type: 'text'; text: string }>;
+  content: ToolContentBlock[];
   isError?: boolean;
 };
 
@@ -48,7 +59,41 @@ const CAPABILITY_LABEL: Readonly<Record<WorkspaceCapability, string>> = {
   'workspace.read': 'ワークスペースの参照権限 (閲覧者 (READ) 以上)',
   'workspace.generate': 'PDF の出力権限 (閲覧者 (READ) 以上)',
   'workspace.write': 'テンプレートの作成権限 (編集者 (WRITE) 以上)',
+  'workspace.design_edit.read':
+    'ChatGPT からのデザイン編集 (有料プラン・閲覧者 (READ) 以上)',
+  'workspace.design_edit.write':
+    'ChatGPT からのデザイン編集の書き込み (適用・白紙の作成。有料プラン・編集者 (WRITE) 以上)',
 };
+
+/**
+ * 拒否の原因がプランか（PRJ-3-2704）。有料プランで解放される capability で、
+ * ロールは前提の capability を持っている（= ロールではなくプランが足りない）とき。
+ *
+ * **今の構成では、ChatGPT の経路（HTTP の widget 公開時）でこの文言は利用者に届かない。**
+ * HTTP はリクエストごとに同じ capability でカタログを組み、権限外のツールを `disable()`
+ * するので、SDK がこのガードより前に `tools/call` を断る（`workspace-role.e2e.ts` で固定）。
+ * 編集のツールは stdio に登録しないので、「カタログが古いまま呼ばれる」経路も無い。
+ * 利用者にプランの案内が届くのは、API が返す 403 `DESIGN_AGENT_OPS_PLAN_REQUIRED` の
+ * 経路（`design-editor-common.ts`）。ここは、カタログとガードの判断がずれた場合
+ * （将来の変更）でもロールの文言で誤って伝えないための備え。
+ */
+export const isPlanDenial = (denial: ToolDenial): boolean =>
+  denial.resolution.status === 'resolved' &&
+  isPaidPlanCapability(denial.requiredCapability) &&
+  denial.resolution.paidPlan !== true &&
+  capabilitiesForRole(denial.resolution.role).has(
+    roleCapabilityFor(denial.requiredCapability),
+  );
+
+/**
+ * 有料プランが要るときの文言（reposts-api の DESIGN_AGENT_OPS_PLAN_REQUIRED と同じ趣旨）。
+ *
+ * ChatGPT 経路専用のツールにだけ出るので、「今のプランでは使えない」事実と代わりの手段
+ * だけを書き、プラン変更は促さない（PRJ-3-2957。OpenAI Plugin guidelines 5.1
+ * 「must not ... promote upgrades」。許されるのは今のプランで使えないことの説明）。
+ */
+export const PLAN_REQUIRED_MESSAGE =
+  'ChatGPT からのデザイン編集は、今のワークスペースのプランでは利用できません（有料プランで利用できる機能です）。Re:port Flow のエディタでは編集できます。';
 
 /**
  * ロールの表示名 (情報設計 用語統一 2026-09: 管理者 / 編集者 / 閲覧者)。
@@ -81,6 +126,9 @@ export const denialMessage = (
       ? 'クライアント側で OAuth トークンを再取得してください (claude.ai / n8n / Make 等の OAuth 設定を確認)'
       : 'authenticate ツールを呼び出してください';
 
+  if (isPlanDenial(denial)) {
+    return `ツール "${denial.toolName}" は現在のプランでは実行できません。${PLAN_REQUIRED_MESSAGE}`;
+  }
   switch (denial.resolution.status) {
     case 'resolved':
       return `ツール "${denial.toolName}" は現在のワークスペース権限では実行できません。${need}／現在のロール: ${roleLabel(denial.resolution.role)}。ワークスペース管理者に権限の変更を依頼してください。`;
@@ -96,7 +144,7 @@ export const denialMessage = (
 export const denialResult = (
   denial: ToolDenial,
   mode: 'stdio' | 'http',
-): GuardedToolResult => ({
+): GuardedToolResult & { content: [{ type: 'text'; text: string }] } => ({
   content: [{ type: 'text', text: `エラー: ${denialMessage(denial, mode)}` }],
   isError: true,
 });
@@ -129,9 +177,11 @@ export const trackToolDenied = (
       resolutionStatus: resolution.status,
       resolvedRole: resolution.status === 'resolved' ? resolution.role : 'NONE',
       reason:
-        resolution.status === 'resolved'
-          ? 'capability-denied'
-          : resolution.reason,
+        resolution.status !== 'resolved'
+          ? resolution.reason
+          : isPlanDenial(denial)
+            ? 'plan-required'
+            : 'capability-denied',
     },
   });
 };
@@ -182,7 +232,7 @@ export const guardToolHandler = <I, R extends GuardedToolResult>(
         resolution: authorization.resolution,
       };
       trackToolDenied(options.telemetry, denial);
-      return denialResult(denial, options.mode) as R;
+      return denialResult(denial, options.mode) as unknown as R;
     }
 
     return handler(input);

@@ -19,6 +19,7 @@ import {
   type WorkspaceRole,
 } from '../workspace-permission';
 import type { WorkspaceAuthorization } from '../workspace-role';
+import { DESIGN_EDITOR_TOOL_NAMES } from '../tools/design-editor-common';
 
 const upstream = jest.fn();
 global.fetch = upstream as unknown as typeof fetch;
@@ -47,9 +48,13 @@ beforeEach(() => {
 });
 
 describe('tools/list をロールでフィルタする', () => {
-  it('ADMIN (stdio) は表に載っている全ツールが見える', async () => {
+  // 仕様変更 (PRJ-3-2679): ChatGPT 内編集のツールは HTTP の ChatGPT App 経路（`?widgets=1`、または上流が受理した ChatGPT 宛てトークン（`chatgpt-app` / `client_platform: chatgpt`）の固定 URL。PRJ-3-2947 / PRJ-3-2950）のときだけ登録する。
+  // 表は経路によらず 1 つなので、stdio で見えるのは「表 − widget 経路専用ツール」。
+  it('ADMIN (stdio) は表に載っている全ツール（widget 経路専用を除く）が見える', async () => {
     expect(await toolNames('stdio', { role: 'ADMIN' })).toEqual(
-      Object.keys(TOOL_CAPABILITIES).sort(),
+      Object.keys(TOOL_CAPABILITIES)
+        .filter((name) => !DESIGN_EDITOR_TOOL_NAMES.includes(name))
+        .sort(),
     );
   });
 
@@ -290,7 +295,9 @@ describe('カタログより後に降格した場合（call ガードが最後�
 });
 
 describe('widget 有効時 (ChatGPT App 経路) でも権限集合がずれない', () => {
-  it('widgets=1 相当でも READ の可視ツールは通常 http と同じ', async () => {
+  // 仕様変更 (PRJ-3-2679): widget 有効時（`?widgets=1`、または受理済みの ChatGPT 宛てトークンの固定 URL。PRJ-3-2947 / PRJ-3-2950）は編集ツールが増える。増えるのはそれだけで、
+  // READ には書き込み（apply_design_changes）を出さない＝既存ツールの権限集合はずれない。
+  it('widget 有効時に READ に増えるのは編集の読み取り 2 ツールだけ（既存の権限集合はずれない）', async () => {
     const authorization = fixedAuthorization('READ');
     const withWidgets = createMcpServer({
       mode: 'http',
@@ -312,7 +319,71 @@ describe('widget 有効時 (ChatGPT App 経路) でも権限集合がずれな�
     await client.close();
 
     expect(tools.map((tool) => tool.name).sort()).toEqual(
-      await toolNames('http', { role: 'READ' }),
+      [
+        ...(await toolNames('http', { role: 'READ' })),
+        'open_design_editor',
+        'preview_design_changes',
+      ].sort(),
     );
+  });
+});
+
+// PRJ-3-2704: ChatGPT 内のデザイン編集は有料プランだけ。無料プランでは一覧に出さず、
+// 名前を直接指定した tools/call も SDK が handler（と上流）より前に断る（ツールを
+// 無効にしているため。プランの案内が利用者に届くのは API の 403 の経路だけ）
+describe('無料プランでは ChatGPT 内のデザイン編集ツールを出さない (PRJ-3-2704)', () => {
+  const connect = async (paidPlan: boolean) => {
+    const server = createMcpServer({
+      mode: 'http',
+      enableWidgets: true,
+      ...authorizationOptions(fixedAuthorization('ADMIN', paidPlan)),
+    });
+    const client = new Client(
+      { name: 'e2e-plan', version: '0.0.0' },
+      { capabilities: {} },
+    );
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+    return client;
+  };
+
+  // 仕様変更 (PRJ-3-3145): 白紙作成の create_blank_design を足して 4 ツール
+  it('無料プランの ADMIN の一覧には編集の 4 ツールが無く、有料プランにはある', async () => {
+    const free = await connect(false);
+    const paid = await connect(true);
+    try {
+      const freeNames = (await free.listTools()).tools.map((t) => t.name);
+      const paidNames = (await paid.listTools()).tools.map((t) => t.name);
+      for (const name of DESIGN_EDITOR_TOOL_NAMES) {
+        expect(freeNames).not.toContain(name);
+        expect(paidNames).toContain(name);
+      }
+      // 編集以外のツールは同じ
+      expect(freeNames.sort()).toEqual(
+        paidNames.filter((n) => !DESIGN_EDITOR_TOOL_NAMES.includes(n)).sort(),
+      );
+    } finally {
+      await free.close();
+      await paid.close();
+    }
+  });
+
+  it('無料プランで編集ツールを直接呼ぶと拒否され、上流 fetch は 0 回', async () => {
+    const free = await connect(false);
+    try {
+      await expect(
+        free.callTool({
+          name: 'open_design_editor',
+          arguments: { designId: 'd1' },
+        }),
+      ).rejects.toThrow(/open_design_editor/);
+      expect(upstream).not.toHaveBeenCalled();
+    } finally {
+      await free.close();
+    }
   });
 });
