@@ -48,8 +48,8 @@ values.
 | Auth | OAuth 2.0 — DCR (RFC 7591), PKCE `S256`, RFC 8707 `resource` |
 
 `initialize` and `tools/list` work unauthenticated, but before sign-in
-`tools/list` shows only the two public-gallery tools; the 14 general-purpose
-tools appear after sign-in. Executing a tool needs a Bearer token.
+`tools/list` shows only the two public-gallery tools; up to 14 general-purpose
+tools appear after sign-in, depending on the workspace role. Executing a tool needs a Bearer token.
 
 ## From a Hugging Face agent
 

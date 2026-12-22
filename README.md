@@ -237,8 +237,8 @@ https://mcp.re-port-flow.com/mcp
 
 `initialize` and `tools/list` work without credentials, but without a token
 `tools/list` returns only the two public-gallery tools (`search_gallery_templates`,
-`get_gallery_template`). After sign-in it returns the 14 general-purpose HTTP
-tools. Every `tools/call` needs a Bearer token.
+`get_gallery_template`). After sign-in it returns up to 14 general-purpose HTTP
+tools, depending on your workspace role. Every `tools/call` needs a Bearer token.
 
 ### Hugging Face
 

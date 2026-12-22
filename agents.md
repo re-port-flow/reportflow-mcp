@@ -60,7 +60,7 @@ walks the OAuth flow: [`examples/`](./examples/).
 | Call | No `Authorization` header |
 |---|---|
 | `initialize` | ✅ 200 |
-| `tools/list` | ✅ 200 — only the two public-gallery tools (`search_gallery_templates`, `get_gallery_template`); the 14 general-purpose tools appear after sign-in |
+| `tools/list` | ✅ 200 — only the two public-gallery tools (`search_gallery_templates`, `get_gallery_template`); after sign-in, up to 14 general-purpose tools, depending on your workspace role |
 | `tools/call` (**any** tool) | ❌ `401` `invalid_token` |
 
 So an agent can connect and see the public-gallery tools with no credentials, but
@@ -68,7 +68,8 @@ cannot execute anything. The `401` carries the RFC 9728 discovery header:
 
 ```
 WWW-Authenticate: Bearer realm="reportflow-mcp",
-  resource_metadata="https://mcp.re-port-flow.com/.well-known/oauth-protected-resource"
+  resource_metadata="https://mcp.re-port-flow.com/.well-known/oauth-protected-resource/mcp",
+  scope="openid profile designs:write pdf:generate"
 ```
 
 ### The header is required; its value is only checked downstream
@@ -95,9 +96,9 @@ Measured against production on 2026-12-22 with a made-up string as the token
 Two consequences worth building around:
 
 - **A gallery call is not proof of a token.** `tools/list` is a better hint:
-  if it shows only the two gallery tools, the token was not accepted or the
+  if it shows only the two gallery tools, the token was not accepted, the
   caller's role could not be resolved (the upstream API refused it with `403`
-  or did not answer). A successful `list_templates` call (read-only, the cheapest
+  or did not answer), or the role grants no workspace access. A successful `list_templates` call (read-only, the cheapest
   workspace tool) confirms it.
 - **Not every bad token resurfaces as an HTTP `401`.** Expired and rejected
   tokens do, but a token without a workspace comes back as a `200` carrying a
@@ -106,7 +107,7 @@ Two consequences worth building around:
 
 ## Tools
 
-Fourteen tools are exposed over HTTP to a signed-in caller. (The stdio package publishes a few more —
+Up to fourteen tools are exposed over HTTP to a signed-in caller; which ones you see depends on your workspace role (a read-only member, for example, does not see `copy_gallery_template`). (The stdio package publishes a few more —
 `authenticate`, `download_file`, `download_zip`, `generate_pdf_async`,
 `generate_pdfs_sync` — which only make sense with a local filesystem.)
 

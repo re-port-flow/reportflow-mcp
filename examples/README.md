@@ -39,7 +39,11 @@ export RF_ACCESS_TOKEN="$(./oauth/get-token.sh | tail -1)"
 ## Verification status
 
 Run against production on 2026-08-30 (`@modelcontextprotocol/sdk` 1.30.0,
-`@huggingface/mcp-client` 0.2.3, Node 22.23.1, macOS `/bin/bash` 3.2.57):
+`@huggingface/mcp-client` 0.2.3, Node 22.23.1, macOS `/bin/bash` 3.2.57). This is a record of the server as it was then
+(v1.4.0). The server has changed since: without a token, `tools/list` now returns
+only the two public-gallery tools, an expired or rejected token gets HTTP `401`,
+and a token without a workspace gets a JSON-RPC error. The comments in the
+examples describe the current behavior; the table below has not been re-run:
 
 | Example | Ran | Result |
 |---|---|---|

@@ -72,8 +72,10 @@ fi
 # data, because the API behind them takes no credentials. (And never use
 # copy_gallery_template as a smoke test: it creates a design on every call.)
 #
-# An invalid token does not come back as HTTP 401 here — the request succeeds
-# and the failure is reported as a tool error, hence the isError branch below.
+# An expired or rejected token gets HTTP 401 (rpc prints no JSON then). A token
+# without a workspace gets a JSON-RPC error, and some upstream failures come back
+# as a tool error, hence the .error and isError branches below.
 rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
   "name":"list_templates","arguments":{}}}' |
-  jq -r 'if .result.isError then "ERROR (token rejected?): " else "" end + (.result.content[]? | select(.type=="text") | .text)'
+  jq -r 'if .error then "ERROR (token rejected?): " + .error.message
+         else (if .result.isError then "ERROR (token rejected?): " else "" end + (.result.content[]? | select(.type=="text") | .text)) end'

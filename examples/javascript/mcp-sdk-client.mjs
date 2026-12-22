@@ -40,12 +40,18 @@ if (token) {
   // smoke test: the gallery tools would answer a bogus token with real data
   // (their REST API takes no credentials), so they prove nothing about it.
   // Not copy_gallery_template either — that creates a design on every call.
-  const result = await client.callTool({ name: 'list_templates', arguments: {} });
-  // A rejected token does NOT come back as an HTTP 401 here. The call succeeds
-  // and the failure is inside the result, so check isError before believing it.
-  console.log('list_templates:', result.isError ? 'ERROR (token rejected?)' : 'ok');
-  for (const part of result.content ?? []) {
-    if (part.type === 'text') console.log(part.text);
+  // An expired or rejected token gets an HTTP 401, which the SDK raises as an
+  // exception. A token without a workspace gets a JSON-RPC error (also raised),
+  // and some upstream failures come back inside the result with isError set.
+  // Check all three before believing the token works.
+  try {
+    const result = await client.callTool({ name: 'list_templates', arguments: {} });
+    console.log('list_templates:', result.isError ? 'ERROR (token rejected?)' : 'ok');
+    for (const part of result.content ?? []) {
+      if (part.type === 'text') console.log(part.text);
+    }
+  } catch (error) {
+    console.log('list_templates: ERROR (token rejected?):', error.message);
   }
 } else {
   console.log('\nRF_ACCESS_TOKEN is not set — tool calls would fail with 401.');
