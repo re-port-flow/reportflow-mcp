@@ -46,6 +46,19 @@ rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{
 #   rpc '<the initialize body above>' | jq -r '.result.instructions'
 
 echo
+# With an expired or rejected token every POST gets HTTP 401 with no JSON-RPC
+# body, so check the status first instead of piping an empty body into jq.
+if [ -n "$TOKEN" ]; then
+  status=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$MCP_URL" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -H "Authorization: Bearer $TOKEN" \
+    -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}')
+  if [ "$status" = "401" ]; then
+    echo "HTTP 401: the token is expired or was rejected. Run examples/oauth/get-token.sh for a new one." >&2
+    exit 1
+  fi
+fi
 echo "== tools/list (works unauthenticated) =="
 rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' |
   jq -r '.result.tools[].name'
@@ -53,9 +66,9 @@ rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' |
 echo
 echo "== tools/call =="
 if [ -z "$TOKEN" ]; then
-  # Every tools/call is gated, including the gallery tools whose descriptions
-  # say "no authentication" — that refers to the underlying REST API, not to
-  # this endpoint. The 401 response carries the RFC 9728 discovery header.
+  # Every tools/call is gated, including the gallery tools, even though the
+  # REST API behind them takes no credentials. The 401 response carries the
+  # RFC 9728 discovery header.
   echo "RF_ACCESS_TOKEN is not set; showing the 401 you would get:"
   curl -sS -i -X POST "$MCP_URL" \
     -H 'Content-Type: application/json' \

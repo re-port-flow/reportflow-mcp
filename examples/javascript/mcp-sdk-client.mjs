@@ -26,7 +26,15 @@ const transport = new StreamableHTTPClientTransport(new URL(MCP_URL), {
 });
 
 const client = new Client({ name: 'reportflow-mcp-example', version: '1.0.0' });
-await client.connect(transport);
+try {
+  await client.connect(transport);
+} catch (error) {
+  // With a token, the server resolves it on every POST, initialize included:
+  // an expired or rejected token fails here with HTTP 401.
+  console.error('connect failed:', error.message);
+  if (token) console.error('The token may be expired or rejected. Get a new one with examples/oauth/get-token.sh.');
+  process.exit(1);
+}
 
 const info = client.getServerVersion();
 console.log(`connected: ${info?.name} ${info?.version}`);
@@ -40,10 +48,10 @@ if (token) {
   // smoke test: the gallery tools would answer a bogus token with real data
   // (their REST API takes no credentials), so they prove nothing about it.
   // Not copy_gallery_template either — that creates a design on every call.
-  // An expired or rejected token gets an HTTP 401, which the SDK raises as an
-  // exception. A token without a workspace gets a JSON-RPC error (also raised),
-  // and some upstream failures come back inside the result with isError set.
-  // Check all three before believing the token works.
+  // An expired or rejected token already failed at connect() above. A token
+  // without a workspace gets a JSON-RPC error here (raised as an exception), and
+  // some upstream failures come back inside the result with isError set. Check
+  // both before believing the token works.
   try {
     const result = await client.callTool({ name: 'list_templates', arguments: {} });
     console.log('list_templates:', result.isError ? 'ERROR (token rejected?)' : 'ok');

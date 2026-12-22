@@ -72,14 +72,16 @@ WWW-Authenticate: Bearer realm="reportflow-mcp",
   scope="openid profile designs:write pdf:generate"
 ```
 
-### The header is required; its value is only checked downstream
+### The header is required; its value decides your tool list
 
 That `401` is raised by the endpoint's own gate, which looks for a Bearer
 header. When a header is sent, its value is used to resolve the caller's
 workspace role, and the tool list is built from that role:
 
 - A token that has **expired**, or that the upstream API **rejects**, gets an
-  HTTP `401` with the same `WWW-Authenticate` header on every `POST` — refresh it.
+  HTTP `401` with the same `WWW-Authenticate` header on a `POST` — refresh it.
+  (A token revoked upstream can keep working for up to about five minutes,
+  while its resolved role is cached.)
 - A value that carries **no workspace** (for example a string that is not a
   Re:port Flow access token) is treated like no token: you get `200` and only
   the public-gallery tools.
@@ -96,9 +98,10 @@ Measured against production on 2026-12-22 with a made-up string as the token
 Two consequences worth building around:
 
 - **A gallery call is not proof of a token.** `tools/list` is a better hint:
-  if it shows only the two gallery tools, the token was not accepted, the
+  if it shows only the two gallery tools, the token was not accepted or the
   caller's role could not be resolved (the upstream API refused it with `403`
-  or did not answer), or the role grants no workspace access. A successful `list_templates` call (read-only, the cheapest
+  or did not answer). A member whose role cannot read the workspace sees the
+  two gallery tools plus the three public-form tools. A successful `list_templates` call (read-only, the cheapest
   workspace tool) confirms it.
 - **Not every bad token resurfaces as an HTTP `401`.** Expired and rejected
   tokens do, but a token without a workspace comes back as a `200` carrying a
