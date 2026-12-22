@@ -4,7 +4,7 @@ import { COPY_PERMISSION_NOTE } from './copy-gallery-template.js';
 export const listTemplatesTool = {
   name: 'list_templates',
   description:
-    'ワークスペース内のテンプレート一覧を取得します。各テンプレートのID・名称・最新バージョン・サムネイルURLを返します。取得したidをdesignId（テンプレートのID）としてPDF出力ツールやget_design_parametersに使用します。テンプレートを選ぶ際は、まず label（名称）とユーザーの希望の一致度を最優先に判断し、最も近いものを選んでください。名称だけで絞り込めない場合に限り作業内容から推測してよく、それでも曖昧な場合は候補を提示してユーザーに確認してください。',
+    'ワークスペース内のテンプレート一覧を取得します。各テンプレートのID・名称・最新バージョン・サムネイルURLを返します。返したidは、PDF出力ツールやget_design_parametersのdesignId（テンプレートのID）になります。label はテンプレートの名称です。ワークスペースにあるテンプレートを調べるときに使います。',
 };
 
 /**
@@ -17,8 +17,8 @@ export const listTemplatesTool = {
  * 載せたが、一覧には次に何をすればよいかが無かった。
  *
  * 値が足りないときの扱い（聞き返す・サンプルは利用者が選んだときだけ）は
- * `get_design_parameters` / 生成ツールの説明 (`sample-policy.ts`) が決めるので、
- * ここでは言い換えない。
+ * 接続時の案内 (`src/instructions.ts`) と `/generate_pdf` レシピの
+ * `TRIAL_SAMPLE_EXCEPTION` が決めるので、ここでは言い換えない。
  */
 export const LIST_TEMPLATES_NEXT_STEP =
   '利用者の依頼に合うテンプレートを label で選び、その id を designId として get_design_parameters で必要な値を確かめてから generate_pdf_sync で PDF を出力してください。依頼に合うテンプレートが無いときは、search_gallery_templates で公開テンプレートを探し、copy_gallery_template で複製してから同じ手順で出力してください。' +

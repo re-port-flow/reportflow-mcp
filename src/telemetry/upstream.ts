@@ -123,6 +123,24 @@ export const recordUpstreamFailure = (failure: UpstreamFailure): void => {
 };
 
 /**
+ * 別のスコープで観測した上流アクセスを、いまの呼び出しスコープへ足す。
+ *
+ * 同じ読み取りを複数の呼び出しで共有する（`design-ops-client.ts` の
+ * `sharedInflight`）と、上流へのリクエストは 1 本だけで、その記録は共有用の
+ * スロットに入る。共有した呼び出しのそれぞれがこれで自分のスロットへ足すので、
+ * 相乗りした側の失敗イベントも「上流を呼ばずに失敗した」(件数 0) には見えない。
+ * 件数は「この呼び出しが結果を使った上流リクエストの本数」で、相乗りした呼び出しの
+ * 件数を合計しても実際に送った本数にはならない。スコープ外では何もしない。
+ */
+export const mergeInvocationUpstream = (observed: InvocationUpstream): void => {
+  const slot = upstreamStorage.getStore();
+  if (!slot) return;
+  slot.requestCount += observed.requestCount;
+  slot.failureCount += observed.failureCount;
+  if (observed.last !== undefined) slot.last = observed.last;
+};
+
+/**
  * 失敗イベントへ載せる properties を組み立てる。
  *
  * 2 つの件数は**常に載せる**。他のフラグ (`gallery-demand.ts`) は「既定と同じ値

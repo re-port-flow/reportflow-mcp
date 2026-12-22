@@ -13,6 +13,15 @@ import { HttpError, WRITE_REJECTED_STATUSES } from '../http.js';
 import type { GalleryCopyObservation } from '../telemetry/gallery-demand.js';
 
 /**
+ * ツール説明に載せる権限の事実 (PRJ-3-3463)。説明文には AI への指示を書かない
+ * (Claude コネクタディレクトリの審査基準「Describe what the tool does, and don't tell
+ * Claude how to behave」)。原因ごとの案内の仕方は {@link COPY_PERMISSION_NOTE} として
+ * ツールの応答にだけ載せる。
+ */
+export const COPY_PERMISSION_FACT =
+  '複製には認証済みで、ワークスペースの編集者以上の権限が必要です。閲覧者の権限では copy_gallery_template は使えません。';
+
+/**
  * 複製を案内する文に添える権限の注記 (PRJ-3-3124)。
  *
  * `copy_gallery_template` は編集者 (WRITE) 以上でないと一覧に出ず、呼んでも
@@ -40,7 +49,7 @@ export const COPY_PERMISSION_NOTE =
 export const copyGalleryTemplateTool = {
   name: 'copy_gallery_template',
   description:
-    '公開テンプレートギャラリーのテンプレートを、認可時に選択した自分のワークスペースへ複製します（要認証・ワークスペースの編集者以上）。複製先ワークスペースは接続時の認可で決まっており、引数で変更できません。成功すると designId と version を返すので、そのまま get_design_parameters → generate_pdf_sync に渡して PDF の出力へ進めます。slug は search_gallery_templates / get_gallery_template で確認してください。注意: 呼ぶたびに新しいテンプレートが 1 件作成されます（同じ slug でも既存の複製は再利用されません）。同じテンプレートを誤って何度も複製しないでください。',
+    '公開テンプレートギャラリーのテンプレートを、認可時に選択した自分のワークスペースへ複製します（要認証・ワークスペースの編集者以上）。複製先ワークスペースは接続時の認可で決まっており、引数で変更できません。成功すると designId と version を返します。どちらも get_design_parameters / generate_pdf_sync の入力になります。slug は search_gallery_templates / get_gallery_template の結果に含まれます。呼ぶたびに新しいテンプレートが 1 件作成されます（同じ slug でも既存の複製は再利用されません）。',
 };
 
 export const copyGalleryTemplateInputSchema = {

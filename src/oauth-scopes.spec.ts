@@ -147,17 +147,17 @@ describe('securitySchemesForTool (PRJ-3-2694)', () => {
     },
   );
 
-  it('公開ツールだけが noauth を持ち、noauth を先に置く', () => {
+  // 仕様変更 (PRJ-3-3341): 公開ツールも noauth を宣言しない。HTTP は未認証の
+  // tools/call を 401 で断るため、noauth の宣言は実際の動作と食い違っていた。
+  it('公開ツールを含む全ツールが oauth2 だけを宣言する（noauth を持たない）', () => {
     for (const name of toolNames) {
-      const schemes = securitySchemesForTool(name);
-      const isPublic = TOOL_CAPABILITIES[name] === 'public';
-      expect(schemes.map((s) => s.type)).toEqual(
-        isPublic ? ['noauth', 'oauth2'] : ['oauth2'],
-      );
+      expect(securitySchemesForTool(name).map((s) => s.type)).toEqual([
+        'oauth2',
+      ]);
     }
   });
 
-  it('公開ツールが 1 つ以上ある（noauth の分岐を実際に通していることの確認）', () => {
+  it('公開ツールが 1 つ以上ある（公開ツールも上の検査を通っていることの確認）', () => {
     expect(toolNames.some((name) => TOOL_CAPABILITIES[name] === 'public')).toBe(
       true,
     );

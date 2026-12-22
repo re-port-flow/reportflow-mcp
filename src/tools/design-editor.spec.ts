@@ -1,4 +1,5 @@
 import zlib from 'node:zlib';
+import jpeg from 'jpeg-js';
 import { z } from 'zod';
 import {
   handleOpenDesignEditor,
@@ -33,11 +34,21 @@ import {
   designBatchInputSchema,
   summarizeDesignState,
   withErrorView,
+  CLAUDE_EDITOR_RESULT_OPTIONS,
 } from './design-editor-common';
 import { canonicalJson, signProposal } from './design-proposal-token';
+import { SHARE_WINDOW_MS, applyDesignOps } from '../design-ops-client';
 import {
+  createInvocationUpstream,
+  runWithInvocationUpstream,
+} from '../telemetry/upstream';
+import {
+  CLAUDE_RESULT_MAX_BYTES,
   RESULT_MAX_BYTES,
   WIDGET_PREVIEW_MAX_BASE64_CHARS,
+  previewImageBudget,
+  previewImageBudgetWithin,
+  previewImageBudgets,
 } from './preview-image';
 
 /**
@@ -45,6 +56,8 @@ import {
  * モックする。認可の境界（ロール・scope）は API と server.ts の capability 表が持つので、
  * ここではツールが「どこへ・何を送り・どう伝えるか」を固定する。
  */
+/** 上流へ送る Authorization（利用者ごとに違う）。同時呼び出しのまとめ方の確認で差し替える */
+let mockBearer = 'Bearer test-token';
 jest.mock('../auth', () => {
   class AuthRequiredError extends Error {
     readonly mode: 'stdio' | 'http';
@@ -65,7 +78,7 @@ jest.mock('../auth', () => {
     getAuthWorkspaceId: jest.fn(),
     requestWithAuth: jest.fn(
       (fn: (h: Record<string, string>) => unknown): unknown =>
-        fn({ Authorization: 'Bearer test-token' }),
+        fn({ Authorization: mockBearer }),
     ),
   };
 });
@@ -169,6 +182,7 @@ const callsTo = (leaf: string) =>
 beforeEach(() => {
   jest.clearAllMocks();
   mockAccessToken = 'access-token-1';
+  mockBearer = 'Bearer test-token';
   authMock.getAuthWorkspaceId.mockResolvedValue(WS);
 });
 
@@ -360,6 +374,167 @@ describe('preview_design_changes', () => {
     expect(JSON.parse(init.body as string)).toEqual({ batch, maxPages: 3 });
   });
 
+  // 以前は先頭 3 ページを描き、予算に収まる 1 ページ目しか載らず、2 ページ目以降の変更が
+  // 画面にもモデルにも見えなかった（PRJ-3-3211。2026-12-08 本番で確認）
+  describe('変更するページの画像を先に載せる', () => {
+    const fivePages = {
+      ...stateFixture,
+      pages: ['p1', 'p2', 'p3', 'p4', 'p5'].map((id) => ({
+        id,
+        label: id,
+        objectSchemes: [],
+      })),
+    };
+    const page3Batch = {
+      schemaVersion: 2 as const,
+      operations: [
+        { kind: 'update_object', pageId: 'p3', objectId: 'o', patch: { x: 1 } },
+      ],
+    };
+    const rendered = (pageCount: number, numbers: number[]) =>
+      response({
+        outcome: 'success',
+        proposed: true,
+        version: 3,
+        baseRevision: 'rev-1',
+        touchedPageIds: ['p3'],
+        pageCount,
+        pages: numbers.map((page) => ({ page, pngBase64: PNG })),
+      });
+    const metaPages = (result: { _meta?: Record<string, unknown> }) =>
+      (
+        result._meta?.[DESIGN_PREVIEW_META_KEY] as {
+          pages: Array<{ page: number }>;
+        }
+      ).pages.map((p) => p.page);
+
+    it('3 ページ目の変更は 3 ページ目まで描画し、3 ページ目を先に載せる', async () => {
+      route({
+        state: () => response(fivePages),
+        preview: () => rendered(5, [1, 2, 3]),
+      });
+
+      const result = await handlePreviewDesignChanges({
+        designId: DESIGN,
+        batch: page3Batch,
+      });
+
+      expect(result.isError).toBeUndefined();
+      const [[, init]] = callsTo('/preview');
+      expect(JSON.parse(init.body as string)).toEqual({
+        batch: page3Batch,
+        maxPages: 3,
+      });
+      expect(metaPages(result)).toEqual([3, 1, 2]);
+      expect(result.content[0].text).not.toContain('載せられませんでした');
+      // 全部画面に載ったときはウィジェット向けの案内も付けない
+      expect(result.structuredContent).not.toHaveProperty('pagesNote');
+    });
+
+    it('5 ページ目の変更は 5 ページ目まで描画する（以前は描画されなかった）', async () => {
+      route({
+        state: () => response(fivePages),
+        preview: () => rendered(5, [1, 2, 3, 4, 5]),
+      });
+      const batch5 = {
+        schemaVersion: 2 as const,
+        operations: [{ ...page3Batch.operations[0], pageId: 'p5' }],
+      };
+
+      const result = await handlePreviewDesignChanges({
+        designId: DESIGN,
+        batch: batch5,
+      });
+
+      const [[, init]] = callsTo('/preview');
+      expect(JSON.parse(init.body as string).maxPages).toBe(5);
+      expect(metaPages(result)).toEqual([5, 1, 2, 3, 4]);
+    });
+
+    it('1 ページ目だけの変更でも既定の 3 ページまで描画する（あふれた先も確かめる）', async () => {
+      route({
+        state: () => response(stateFixture),
+        preview: () => rendered(1, [1]),
+      });
+      await handlePreviewDesignChanges({ designId: DESIGN, batch });
+      const [[, init]] = callsTo('/preview');
+      expect(JSON.parse(init.body as string).maxPages).toBe(3);
+    });
+
+    it('描画結果のページ数が適用前と違えば、番号が対応しないので先頭から載せる', async () => {
+      route({
+        state: () => response(fivePages),
+        preview: () => rendered(6, [1, 2, 3]),
+      });
+      const result = await handlePreviewDesignChanges({
+        designId: DESIGN,
+        batch: page3Batch,
+      });
+      expect(metaPages(result)).toEqual([1, 2, 3]);
+      // ウィジェットの「変更をプレビュー」は本文を使わないので、画面向けの案内も渡す
+      expect(String(result.structuredContent?.['pagesNote'])).toContain(
+        '変更前の 3 ページ目',
+      );
+    });
+
+    it('変更ページが添付の上限（3 件）を超えたら、画面にだけ出たページを画面で確かめるよう伝える', async () => {
+      route({
+        state: () => response(fivePages),
+        preview: () => rendered(5, [1, 2, 3, 4, 5]),
+      });
+      const batch4 = {
+        schemaVersion: 2 as const,
+        operations: ['p1', 'p2', 'p3', 'p4'].map((pageId) => ({
+          ...page3Batch.operations[0],
+          pageId,
+        })),
+      };
+      const result = await handlePreviewDesignChanges({
+        designId: DESIGN,
+        batch: batch4,
+      });
+      expect(result.content.slice(1)).toHaveLength(3);
+      expect(metaPages(result).slice(0, 4)).toEqual([1, 2, 3, 4]);
+      expect(result.content[0].text).toContain(
+        '4 ページ目の画像は画面には表示していますが、あなたには添付していません',
+      );
+    });
+
+    it('state を読んだ後に別の編集が入った（revision が違う）なら、番号が対応しないので先頭から載せる', async () => {
+      route({
+        state: () => response({ ...fivePages, revision: 'rev-0' }),
+        preview: () => rendered(5, [1, 2, 3]),
+      });
+      const result = await handlePreviewDesignChanges({
+        designId: DESIGN,
+        batch: page3Batch,
+      });
+      expect(metaPages(result)).toEqual([1, 2, 3]);
+      expect(result.content[0].text).not.toContain('載せられませんでした');
+      expect(result.content[0].text).toContain('適用前の 3 ページ目');
+      // ページ数は変わっていないので、理由を「ページ数が変わった」と言い切らない
+      expect(result.content[0].text).not.toContain('ページ数が変わった');
+      expect(String(result.structuredContent?.['pagesNote'])).not.toContain(
+        'ページ数が変わった',
+      );
+    });
+
+    it('state を読めなくても、先頭 3 ページで変更案は作る', async () => {
+      route({
+        state: () => response({ message: 'x' }, 500),
+        preview: () => rendered(5, [1, 2, 3]),
+      });
+      const result = await handlePreviewDesignChanges({
+        designId: DESIGN,
+        batch: page3Batch,
+      });
+      expect(result.isError).toBeUndefined();
+      const [[, init]] = callsTo('/preview');
+      expect(JSON.parse(init.body as string).maxPages).toBe(3);
+      expect(metaPages(result)).toEqual([1, 2, 3]);
+    });
+  });
+
   it('HTTP の Bearer が無い経路では、適用できる変更案を作れないのでエラーにする', async () => {
     route({
       preview: () =>
@@ -408,6 +583,36 @@ describe('preview_design_changes', () => {
       designId: DESIGN,
       error: { code: 'not_found', operationIndex: 0 },
     });
+    // 直し方が無い拒否には howToFix を付けない
+    expect(result.structuredContent).not.toHaveProperty('howToFix');
+  });
+
+  // PRJ-3-3211: ChatGPT は structuredContent をモデルへ渡す。kind を推測で外し続けたので、
+  // 拒否した操作に合わせた直し方を structuredContent と本文の両方に載せる
+  it('未知の kind で拒否されたら、正しい kind と操作の形を直し方として返す', async () => {
+    route({
+      preview: () =>
+        response({
+          outcome: 'validation_failed',
+          error: {
+            code: 'unknown_kind',
+            message: '未知の操作 kind です: remove_object',
+            operationIndex: 0,
+          },
+        }),
+    });
+    const result = await handlePreviewDesignChanges({
+      designId: DESIGN,
+      batch: {
+        schemaVersion: 2,
+        operations: [{ kind: 'remove_object', pageId: 'p1', objectId: 'o1' }],
+      },
+    });
+    const howToFix = (result.structuredContent as { howToFix?: string })
+      .howToFix;
+    expect(howToFix).toContain('"kind": "delete_object"');
+    expect(howToFix).toContain('update_object');
+    expect(result.content[0].text).toContain(`直し方: ${howToFix}`);
   });
 
   it('壊れた base64 の画像はウィジェットへ渡さない', async () => {
@@ -533,7 +738,8 @@ describe('結果を ChatGPT の上限より小さくする（PRJ-3-3211）', () 
     expect(pages).toEqual([
       { page: 1, pngBase64: expect.any(String), mimeType: 'image/jpeg' },
     ]);
-    expect(result.content[1]).toEqual({
+    // content[1] はモデル向けの ID 要約（PRJ-3-3538）。画像はその後ろ
+    expect(result.content[2]).toEqual({
       type: 'image',
       data: expect.any(String),
       mimeType: 'image/jpeg',
@@ -608,7 +814,8 @@ describe('結果を ChatGPT の上限より小さくする（PRJ-3-3211）', () 
     expect(bytes).toBeLessThan(RESULT_MAX_BYTES);
     // 前提: 要約だけで画像を載せる余地が減っている（画像は載らない）
     expect(result._meta?.[DESIGN_PREVIEW_META_KEY]).toBeUndefined();
-    expect(result.content).toHaveLength(1);
+    // 本文と ID 要約（PRJ-3-3538）の 2 つだけで、画像は付かない
+    expect(result.content.map((part) => part.type)).toEqual(['text', 'text']);
     expect(result.content[0].text).toContain('大きすぎるため');
   });
 
@@ -648,6 +855,242 @@ describe('結果を ChatGPT の上限より小さくする（PRJ-3-3211）', () 
     });
     // 前提: batch の分だけ画像の予算が減り、画像は載らない
     expect(result._meta?.[DESIGN_PREVIEW_META_KEY]).toBeUndefined();
+  });
+});
+
+// PRJ-3-3452: Claude（claude.ai / Desktop）は結果がおよそ 15 万字を超えると UI（編集画面と
+// 「適用」ボタン）を描画しない。Claude からの接続では結果全体を CLAUDE_RESULT_MAX_BYTES に抑える
+describe('Claude が UI を描画できる大きさに抑える（PRJ-3-3452）', () => {
+  /** Claude が UI を描画しなくなる結果の文字数（Claude の MCP Apps troubleshooting） */
+  const CLAUDE_UI_MAX_CHARS = 150_000;
+  // PNG として読めない画像は作り直されず、そのままの大きさで予算に当たる
+  const unreadable = 'A'.repeat(300_000);
+  const claude = CLAUDE_EDITOR_RESULT_OPTIONS;
+  /** 罫線と文字の多い A4 200DPI の帳票（既定の作り直し方では base64 で約 24 万字の JPEG になる） */
+  const formPng = (): string => {
+    const width = 1654;
+    const height = 2339;
+    const rgba = Buffer.alloc(width * height * 4, 255);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = (y * width + x) * 4;
+        let v = 255;
+        if (y % 60 < 2 && x > 100 && x < 1550) v = 0;
+        if (y % 60 > 20 && y % 60 < 40 && x % 30 < 18 && x > 120 && x < 900)
+          v = 40;
+        rgba[i] = v;
+        rgba[i + 1] = v;
+        rgba[i + 2] = v;
+      }
+    }
+    return encodeTestPng(width, height, rgba).toString('base64');
+  };
+  // A4 200DPI の PNG を純 JS で読み直すので 1 ページ数秒かかる
+  jest.setTimeout(60_000);
+
+  it('前提: バイトで抑えれば文字数でも 15 万を下回る（上限そのものが 15 万字未満）', () => {
+    expect(CLAUDE_RESULT_MAX_BYTES).toBeLessThan(CLAUDE_UI_MAX_CHARS);
+  });
+
+  it('上限を渡さない予算は従来（ChatGPT に合わせた RESULT_MAX_BYTES）と同じ', () => {
+    const part = { a: 'x'.repeat(10_000) };
+    expect(previewImageBudgetWithin(RESULT_MAX_BYTES, part)).toBe(
+      previewImageBudget(part),
+    );
+    expect(
+      previewImageBudgetWithin(CLAUDE_RESULT_MAX_BYTES, part),
+    ).toBeLessThan(previewImageBudget(part));
+  });
+
+  it('モデルに画像を付けないときは、2 つ分の予算を画面に回す（上限は WIDGET_PREVIEW_MAX_BASE64_CHARS）', () => {
+    const part = { a: 'x'.repeat(10_000) };
+    const perSide = previewImageBudgetWithin(CLAUDE_RESULT_MAX_BYTES, part);
+    expect(previewImageBudgets(claude, part)).toEqual({
+      widget: perSide * 2,
+      model: 0,
+    });
+    expect(previewImageBudgets({}, part)).toEqual({
+      widget: previewImageBudget(part),
+      model: previewImageBudget(part),
+    });
+    expect(
+      previewImageBudgets({ modelPreviewImages: false }, part).widget,
+    ).toBe(WIDGET_PREVIEW_MAX_BASE64_CHARS);
+  });
+
+  it('open_design_editor: 大きな画像でも結果全体を 15 万字未満にし、ID 要約は残す', async () => {
+    route({
+      state: () => response(stateFixture),
+      preview: () =>
+        response({
+          outcome: 'success',
+          proposed: false,
+          baseRevision: 'rev-1',
+          pageCount: 1,
+          pages: [{ page: 1, pngBase64: unreadable }],
+        }),
+    });
+    const result = await withErrorView((input: { designId: string }) =>
+      handleOpenDesignEditor(input, claude),
+    )({ designId: DESIGN });
+    expect(JSON.stringify(result).length).toBeLessThan(CLAUDE_UI_MAX_CHARS);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(
+      CLAUDE_RESULT_MAX_BYTES,
+    );
+    expect(result.isError).not.toBe(true);
+    // ID 要約（PRJ-3-3538）は残る。画像は上限に収まらないので付かない
+    expect(result.content.map((part) => part.type)).toEqual(['text', 'text']);
+    const summary = result.content[1];
+    expect(summary.type).toBe('text');
+    expect(
+      JSON.parse(summary.type === 'text' ? summary.text : '{}'),
+    ).toMatchObject({
+      designId: DESIGN,
+    });
+    expect(result._meta?.[DESIGN_PREVIEW_META_KEY]).toBeUndefined();
+  });
+
+  it('open_design_editor: 画像は画面にだけ載せ、モデルには付けない（同じ画像を 2 回載せない）', async () => {
+    route({
+      state: () => response(stateFixture),
+      preview: () =>
+        response({
+          outcome: 'success',
+          proposed: false,
+          baseRevision: 'rev-1',
+          pageCount: 1,
+          pages: [{ page: 1, pngBase64: PNG }],
+        }),
+    });
+    const result = await handleOpenDesignEditor({ designId: DESIGN }, claude);
+    expect(result.content.map((part) => part.type)).toEqual(['text', 'text']);
+    expect(
+      (result._meta?.[DESIGN_PREVIEW_META_KEY] as { pages: unknown[] }).pages,
+    ).toHaveLength(1);
+    // モデルには「画面には表示しているが、モデルには渡していない」と伝える
+    const text =
+      result.content[0].type === 'text' ? result.content[0].text : '';
+    expect(text).toContain('画面に表示しています');
+    // わざと付けていないので、大きさを理由にしない（誤った理由をユーザーへ伝えさせない）
+    expect(text).toContain('画像はモデルには渡していません');
+    expect(text).not.toContain('大きすぎるため画像を添付していません');
+  });
+
+  it('open_design_editor: 罫線と文字の多い A4 の帳票 1 ページを画面に載せ、結果全体は 15 万字未満', async () => {
+    const page = formPng();
+    route({
+      state: () => response(stateFixture),
+      preview: () =>
+        response({
+          outcome: 'success',
+          proposed: false,
+          baseRevision: 'rev-1',
+          pageCount: 1,
+          pages: [{ page: 1, pngBase64: page }],
+        }),
+    });
+    const result = await handleOpenDesignEditor({ designId: DESIGN }, claude);
+    expect(JSON.stringify(result).length).toBeLessThan(CLAUDE_UI_MAX_CHARS);
+    const pages = (
+      result._meta?.[DESIGN_PREVIEW_META_KEY] as {
+        pages: Array<{ mimeType: string; pngBase64: string }>;
+      }
+    ).pages;
+    expect(pages).toHaveLength(1);
+    expect(pages[0].mimeType).toBe('image/jpeg');
+    // 長辺 800px に作り直している
+    const decoded = jpeg.decode(Buffer.from(pages[0].pngBase64, 'base64'));
+    expect(Math.max(decoded.width, decoded.height)).toBe(800);
+  });
+
+  it('preview_design_changes: 罫線と文字の多い A4 の帳票 1 ページを画面に載せ、「適用」に要る変更案も届ける', async () => {
+    const page = formPng();
+    route({
+      preview: () =>
+        response({
+          outcome: 'success',
+          proposed: true,
+          version: 3,
+          baseRevision: 'rev-1',
+          touchedPageIds: ['p1'],
+          createdRefs: [],
+          pageCount: 1,
+          pages: [{ page: 1, pngBase64: page }],
+        }),
+    });
+    const result = await handlePreviewDesignChanges(
+      { designId: DESIGN, batch },
+      claude,
+    );
+    expect(JSON.stringify(result).length).toBeLessThan(CLAUDE_UI_MAX_CHARS);
+    expect(
+      (result._meta?.[DESIGN_PREVIEW_META_KEY] as { pages: unknown[] }).pages,
+    ).toHaveLength(1);
+    expect(result.content.map((part) => part.type)).toEqual(['text']);
+    expect(result._meta?.[DESIGN_PROPOSAL_META_KEY]).toEqual({ batch });
+  });
+
+  it('同じ画像でも上限を渡さなければ（ChatGPT）従来どおり画像を付ける', async () => {
+    route({
+      state: () => response(stateFixture),
+      preview: () =>
+        response({
+          outcome: 'success',
+          proposed: false,
+          baseRevision: 'rev-1',
+          pageCount: 1,
+          pages: [{ page: 1, pngBase64: 'A'.repeat(100_000) }],
+        }),
+    });
+    const chatgpt = await handleOpenDesignEditor({ designId: DESIGN });
+    expect(chatgpt.content.map((part) => part.type)).toContain('image');
+    route({
+      state: () => response(stateFixture),
+      preview: () =>
+        response({
+          outcome: 'success',
+          proposed: false,
+          baseRevision: 'rev-1',
+          pageCount: 1,
+          pages: [{ page: 1, pngBase64: 'A'.repeat(100_000) }],
+        }),
+    });
+    const forClaude = await handleOpenDesignEditor(
+      { designId: DESIGN },
+      claude,
+    );
+    expect(forClaude.content.map((part) => part.type)).not.toContain('image');
+    expect(JSON.stringify(forClaude).length).toBeLessThan(CLAUDE_UI_MAX_CHARS);
+  });
+
+  it('preview_design_changes: 大きな画像でも結果全体を 15 万字未満にし、「適用」に要る変更案と署名は届ける', async () => {
+    route({
+      preview: () =>
+        response({
+          outcome: 'success',
+          proposed: true,
+          version: 3,
+          baseRevision: 'rev-1',
+          touchedPageIds: ['p1'],
+          createdRefs: [],
+          pageCount: 3,
+          pages: [1, 2, 3].map((page) => ({ page, pngBase64: unreadable })),
+        }),
+    });
+    const result = await withErrorView(
+      (input: Parameters<typeof handlePreviewDesignChanges>[0]) =>
+        handlePreviewDesignChanges(input, claude),
+    )({ designId: DESIGN, batch });
+    expect(JSON.stringify(result).length).toBeLessThan(CLAUDE_UI_MAX_CHARS);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(
+      CLAUDE_RESULT_MAX_BYTES,
+    );
+    // ウィジェットは batch と proposalToken がそろえば「適用」を出す（design-editor.ts）
+    expect(result.structuredContent).toMatchObject({ view: 'proposal' });
+    expect(result.structuredContent?.['proposalToken']).toEqual(
+      expect.any(String),
+    );
+    expect(result._meta?.[DESIGN_PROPOSAL_META_KEY]).toEqual({ batch });
   });
 });
 
@@ -794,7 +1237,8 @@ describe('プレビュー画像をモデルにも見せる（PRJ-3-2678）', () 
     expect(result.content[0].text).toContain(
       'プレビュー画像（1 ページ目）を添付しました',
     );
-    expect(result.content.slice(1)).toEqual([
+    // content[1] はモデル向けの ID 要約（PRJ-3-3538）。画像はその後ろ
+    expect(result.content.slice(2)).toEqual([
       { type: 'image', data: PNG, mimeType: 'image/png' },
     ]);
   });
@@ -904,6 +1348,20 @@ describe('apply_design_changes', () => {
     });
     expect(result.content[0].text).toContain('反映されていません');
     expect(result.content[0].text).toContain('open_design_editor');
+  });
+
+  it('プレビュー後に登録した画像の期限が切れたら、登録し直しを案内する（PRJ-3-3371）', async () => {
+    route({
+      apply: () =>
+        response({
+          outcome: 'validation_failed',
+          error: { code: 'image_asset_expired', message: 'gone' },
+        }),
+    });
+    const result = await handleApplyDesignChanges(input);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('反映されていません');
+    expect(result.content[0].text).toContain('register_design_image');
   });
 
   it('権限不足（usecase の permission_denied）は書き込みが無いと伝える', async () => {
@@ -1701,6 +2159,191 @@ describe('withErrorView', () => {
 });
 
 // reportflow-mcp#208 の指摘: ページごとの上限だけでは要約全体が大きくなりうる
+// PRJ-3-3211: 要約に入りきらなかったオブジェクトを取り出す手段が無く、ChatGPT が
+// 「省略されたオブジェクトを追加取得する機能が無いので全ページの修正を完遂できない」と答えた
+describe('summarizeDesignState のページ指定と続きの位置', () => {
+  const textObjects = (prefix: string, n: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      id: `${prefix}-${i}`,
+      objectType: 'text',
+      text: 't',
+    }));
+  const pagesOf = (counts: number[]) =>
+    counts.map((n, p) => ({
+      id: `p${p + 1}`,
+      objectSchemes: textObjects(`o${p + 1}`, n),
+    }));
+
+  it('全体の上限で省いたページには nextObjectOffset 0 が付き、pages で指定すると中身を取れる', () => {
+    const state = {
+      ...stateFixture,
+      pages: pagesOf([150, 150, 150, 10]),
+      examples: [],
+    };
+    const first = summarizeDesignState(state);
+    expect(first.pageCount).toBe(4);
+    expect(first.pages.map((page) => page.pageNumber)).toEqual([1, 2, 3, 4]);
+    expect(first.pages[2]).toMatchObject({
+      omittedObjects: 50,
+      nextObjectOffset: 100,
+    });
+    expect(first.pages[3]).toMatchObject({
+      objects: [],
+      omittedObjects: 10,
+      nextObjectOffset: 0,
+    });
+
+    const page4 = summarizeDesignState(state, { pages: [4] });
+    expect(page4.pages).toHaveLength(1);
+    expect(page4.pages[0]).toMatchObject({ id: 'p4', pageNumber: 4 });
+    expect(page4.pages[0].objects).toHaveLength(10);
+    expect(page4.pages[0]).not.toHaveProperty('nextObjectOffset');
+    expect(page4.omittedPages).toBe(3);
+
+    const page3 = summarizeDesignState(state, {
+      pages: [3],
+      objectOffset: 100,
+    });
+    expect(page3.pages[0]).toMatchObject({ pageNumber: 3, objectOffset: 100 });
+    expect(page3.pages[0].objects.map((o) => o.id)).toEqual(
+      Array.from({ length: 50 }, (_, i) => `o3-${100 + i}`),
+    );
+    expect(page3.pages[0]).not.toHaveProperty('omittedObjects');
+  });
+
+  it('1 ページの上限を超えるページは nextObjectOffset をたどると全オブジェクトを 1 回ずつ取れる', () => {
+    const state = {
+      ...stateFixture,
+      pages: pagesOf([MAX_OBJECTS_PER_PAGE * 2 + 7]),
+      examples: [],
+    };
+    const seen: string[] = [];
+    let offset: number | undefined = 0;
+    for (let guard = 0; offset !== undefined && guard < 10; guard += 1) {
+      const page: ReturnType<typeof summarizeDesignState>['pages'][number] =
+        summarizeDesignState(state, {
+          pages: [1],
+          objectOffset: offset,
+        }).pages[0];
+      seen.push(...page.objects.map((o) => o.id));
+      offset = page.nextObjectOffset;
+    }
+    expect(offset).toBeUndefined();
+    expect(seen).toEqual(
+      textObjects('o1', MAX_OBJECTS_PER_PAGE * 2 + 7).map((o) => o.id),
+    );
+  });
+
+  it('子孫の途中で予算が尽きたオブジェクトは捨てて、次はそのオブジェクトから取り直す', () => {
+    const group = (id: string, n: number) => ({
+      id,
+      objectType: 'group',
+      objectSchemes: textObjects(`${id}c`, n),
+    });
+    const state = {
+      ...stateFixture,
+      pages: [
+        { id: 'p1', objectSchemes: [group('g0', 100), group('g1', 100)] },
+      ],
+      examples: [],
+    };
+    const first = summarizeDesignState(state, { pages: [1] }).pages[0];
+    expect(first.objects.map((o) => o.id)).toEqual(['g0']);
+    expect(first.nextObjectOffset).toBe(1);
+    // 省略数は「結果に無いもの」の数（g1 とその子 100 件）
+    expect(first.omittedObjects).toBe(101);
+    const second = summarizeDesignState(state, { pages: [1], objectOffset: 1 })
+      .pages[0];
+    expect(second.objects.map((o) => o.id)).toEqual(['g1']);
+    expect(second.objects[0].children).toHaveLength(100);
+    expect(second).not.toHaveProperty('nextObjectOffset');
+  });
+
+  it('取り直しのために捨てたオブジェクトの分は、後ろのページの予算から引かない', () => {
+    const group = (id: string, n: number) => ({
+      id,
+      objectType: 'group',
+      objectSchemes: textObjects(`${id}c`, n),
+    });
+    const state = {
+      ...stateFixture,
+      pages: [
+        { id: 'p1', objectSchemes: [group('g0', 100), group('g1', 100)] },
+        { id: 'p2', objectSchemes: textObjects('q', 150) },
+        { id: 'p3', objectSchemes: textObjects('r', 150) },
+      ],
+      examples: [],
+    };
+    const summary = summarizeDesignState(state);
+    // 1 ページ目は g0（101 件）だけ使う。捨てた g1 の分（49 件）を全体の予算から引くと、
+    // 3 ページ目は 400 - 150 - 150 = 100 件しか入らない。引かなければ 400 - 101 - 150 = 149 件
+    expect(MAX_TOTAL_OBJECTS).toBe(400);
+    expect(summary.pages[0].objects.map((o) => o.id)).toEqual(['g0']);
+    expect(summary.pages[1].objects).toHaveLength(MAX_OBJECTS_PER_PAGE);
+    expect(summary.pages[2].objects).toHaveLength(149);
+    expect(summary.pages[2].nextObjectOffset).toBe(149);
+  });
+
+  it('深さの上限だけで子を省いたオブジェクトは、予算がちょうど尽きても捨てない', () => {
+    const deep = (id: string) => ({
+      id,
+      objectType: 'group',
+      objectSchemes: [
+        {
+          id: `${id}-1`,
+          objectType: 'group',
+          objectSchemes: [
+            {
+              id: `${id}-2`,
+              objectType: 'group',
+              objectSchemes: [{ id: `${id}-3`, objectType: 'text' }],
+            },
+          ],
+        },
+      ],
+    });
+    const state = {
+      ...stateFixture,
+      pages: [
+        {
+          id: 'p1',
+          objectSchemes: [
+            ...textObjects('t', MAX_OBJECTS_PER_PAGE - 3),
+            deep('d'),
+          ],
+        },
+      ],
+      examples: [],
+    };
+    const page = summarizeDesignState(state, { pages: [1] }).pages[0];
+    expect(page.objects.map((o) => o.id)).toContain('d');
+    expect(page).not.toHaveProperty('nextObjectOffset');
+  });
+
+  it('最初の 1 件だけで予算を超えるときは同じ位置を返し続けない', () => {
+    const state = {
+      ...stateFixture,
+      pages: [
+        {
+          id: 'p1',
+          objectSchemes: [
+            {
+              id: 'big',
+              objectType: 'group',
+              objectSchemes: textObjects('c', MAX_OBJECTS_PER_PAGE + 5),
+            },
+            { id: 'next', objectType: 'text', text: 't' },
+          ],
+        },
+      ],
+      examples: [],
+    };
+    const page = summarizeDesignState(state, { pages: [1] }).pages[0];
+    expect(page.objects.map((o) => o.id)).toEqual(['big']);
+    expect(page.nextObjectOffset).toBe(1);
+  });
+});
+
 describe('summarizeDesignState の全体の上限', () => {
   type Summarized = { children?: Summarized[] };
   const count = (objects: Summarized[]): number =>
@@ -1752,7 +2395,8 @@ describe('summarizeDesignState の全体の上限', () => {
     expect(object.objectType).toHaveLength(MAX_ID_CHARS);
   });
 
-  it('open_design_editor の text に要約の JSON を重ねない（structuredContent にだけ載せる）', async () => {
+  // 本文（content[0]）には要約を重ねない。モデル向けの JSON は 2 つ目の text の ID 要約だけ（PRJ-3-3538）
+  it('open_design_editor の本文（1 つ目の text）には要約の JSON を重ねない', async () => {
     route({
       state: () => response(stateFixture),
       preview: () =>
@@ -1766,6 +2410,647 @@ describe('summarizeDesignState の全体の上限', () => {
     const result = await handleOpenDesignEditor({ designId: DESIGN });
     expect(result.content[0].text).not.toContain('請求書');
     expect(result.structuredContent).toMatchObject({ pages: [{ id: 'p1' }] });
+    expect(
+      JSON.parse((result.content[1] as { text: string }).text),
+    ).toMatchObject({ pages: [{ id: 'p1' }] });
+  });
+});
+
+describe('summarizeDesignState の childrenOmitted と parentObjectId（PRJ-3-3211）', () => {
+  const leaf = (id: string) => ({ id, objectType: 'text', text: 't' });
+  type Node = {
+    id: string;
+    objectType: string;
+    text?: string;
+    objectSchemes?: Node[];
+  };
+  type Summarized = {
+    id: string;
+    childrenOmitted?: true;
+    children?: Summarized[];
+  };
+  const ids = (objects: Summarized[]): string[] =>
+    objects.flatMap((o) => [o.id, ...ids(o.children ?? [])]);
+  const allIds = (objects: Node[]): string[] =>
+    objects.flatMap((o) => [o.id, ...allIds(o.objectSchemes ?? [])]);
+
+  // 深い入れ子（MAX_OBJECT_DEPTH より深い）と、1 件で予算を超えるグループの両方を、
+  // childrenOmitted と parentObjectId・objectOffset をたどって全件取れることを固定する
+  it('どの入れ子・大きさでも、childrenOmitted をたどると全オブジェクトを取れる', () => {
+    const deep: Node = {
+      id: 'd1',
+      objectType: 'group',
+      objectSchemes: [
+        {
+          id: 'd2',
+          objectType: 'group',
+          objectSchemes: [
+            {
+              id: 'd3',
+              objectType: 'group',
+              objectSchemes: [
+                { id: 'd4', objectType: 'group', objectSchemes: [leaf('d5')] },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const big: Node = {
+      id: 'big',
+      objectType: 'group',
+      objectSchemes: Array.from({ length: MAX_OBJECTS_PER_PAGE * 2 }, (_, i) =>
+        leaf(`b${i}`),
+      ),
+    };
+    const pageObjects: Node[] = [deep, big, leaf('last')];
+    const state = {
+      ...stateFixture,
+      pages: [{ id: 'p1', objectSchemes: pageObjects }],
+      examples: [],
+    };
+
+    const seen = new Set<string>();
+    const queue: { parentObjectId?: string; objectOffset: number }[] = [
+      { objectOffset: 0 },
+    ];
+    for (let guard = 0; queue.length > 0 && guard < 50; guard += 1) {
+      const request = queue.shift() as {
+        parentObjectId?: string;
+        objectOffset: number;
+      };
+      const page = summarizeDesignState(state, { pages: [1], ...request })
+        .pages[0];
+      ids(page.objects).forEach((id) => seen.add(id));
+      const visit = (objects: Summarized[]) =>
+        objects.forEach((o) => {
+          if (o.childrenOmitted)
+            queue.push({ parentObjectId: o.id, objectOffset: 0 });
+          visit(o.children ?? []);
+        });
+      visit(page.objects);
+      if (page.nextObjectOffset !== undefined)
+        queue.push({ ...request, objectOffset: page.nextObjectOffset });
+    }
+    expect(queue).toHaveLength(0);
+    expect([...seen].sort()).toEqual(allIds(pageObjects).sort());
+  });
+
+  it('深さの上限で子を省いたオブジェクトに childrenOmitted を付ける', () => {
+    const state = {
+      ...stateFixture,
+      pages: [
+        {
+          id: 'p1',
+          objectSchemes: [
+            {
+              id: 'a',
+              objectType: 'group',
+              objectSchemes: [
+                {
+                  id: 'b',
+                  objectType: 'group',
+                  objectSchemes: [
+                    {
+                      id: 'c',
+                      objectType: 'group',
+                      objectSchemes: [leaf('d')],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      examples: [],
+    };
+    const [a] = summarizeDesignState(state).pages[0].objects;
+    expect(a.childrenOmitted).toBeUndefined();
+    const c = a.children?.[0].children?.[0];
+    expect(c).toMatchObject({ id: 'c', childrenOmitted: true });
+    expect(c?.children).toBeUndefined();
+  });
+
+  it('ページ番号は API の配列の位置で数え、形の崩れたページを除いても番号がずれない', () => {
+    const state = {
+      ...stateFixture,
+      pages: [null, { id: 'p2', objectSchemes: [leaf('x')] }],
+      examples: [],
+    } as unknown as Parameters<typeof summarizeDesignState>[0];
+    const summary = summarizeDesignState(state, { pages: [2] });
+    expect(summary.pageCount).toBe(2);
+    expect(summary.pages).toEqual([
+      expect.objectContaining({ id: 'p2', pageNumber: 2 }),
+    ]);
+    expect(summarizeDesignState(state).pages.map((p) => p.pageNumber)).toEqual([
+      2,
+    ]);
+  });
+});
+
+describe('open_design_editor の pages・objectOffset（PRJ-3-3211）', () => {
+  const manyPages = {
+    ...stateFixture,
+    pages: Array.from({ length: 4 }, (_, p) => ({
+      id: `p${p + 1}`,
+      objectSchemes: Array.from({ length: 150 }, (_, i) => ({
+        id: `o${p + 1}-${i}`,
+        objectType: 'text',
+        text: 't',
+      })),
+    })),
+  };
+  const noPreview = () =>
+    response({
+      outcome: 'success',
+      baseRevision: 'rev-1',
+      pageCount: 0,
+      pages: [],
+    });
+
+  it('入りきらなかったときは、続きの読み方を text で伝える', async () => {
+    route({ state: () => response(manyPages), preview: noPreview });
+    const result = await handleOpenDesignEditor({ designId: DESIGN });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toContain(
+      '3 ページ目のページ直下の続きは objectOffset 100 から',
+    );
+    expect(result.content[0].text).toContain(
+      '4 ページ目のページ直下の続きは objectOffset 0 から',
+    );
+    expect(result.content[0].text).toContain('pages');
+  });
+
+  it('pages で指定したページだけを要約する', async () => {
+    route({ state: () => response(manyPages), preview: noPreview });
+    const result = await handleOpenDesignEditor({
+      designId: DESIGN,
+      pages: [4],
+      objectOffset: 0,
+    });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      pageCount: 4,
+      omittedPages: 3,
+      pages: [{ id: 'p4', pageNumber: 4 }],
+    });
+    expect(result.content[0].text).toContain('4 ページ中 4 ページ目');
+  });
+
+  it('無いページ番号はエラーにしてページ数を伝える', async () => {
+    route({ state: () => response(manyPages), preview: noPreview });
+    const result = await handleOpenDesignEditor({
+      designId: DESIGN,
+      pages: [5],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('4 ページです');
+  });
+
+  it('parentObjectId で開いた結果の続きは、同じ parentObjectId を渡すよう書く', async () => {
+    const bigGroup = {
+      ...stateFixture,
+      pages: [
+        {
+          id: 'p1',
+          objectSchemes: [
+            {
+              id: 'big',
+              objectType: 'group',
+              objectSchemes: Array.from(
+                { length: MAX_OBJECTS_PER_PAGE + 20 },
+                (_, i) => ({
+                  id: `c${i}`,
+                  objectType: 'text',
+                  text: 't',
+                }),
+              ),
+            },
+          ],
+        },
+      ],
+    };
+    route({ state: () => response(bigGroup), preview: noPreview });
+    const result = await handleOpenDesignEditor({
+      designId: DESIGN,
+      pages: [1],
+      parentObjectId: 'big',
+    });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      pages: [
+        { parentObjectId: 'big', nextObjectOffset: MAX_OBJECTS_PER_PAGE },
+      ],
+    });
+    expect(result.content[0].text).toContain(
+      `parentObjectId big と objectOffset ${MAX_OBJECTS_PER_PAGE} を渡す`,
+    );
+  });
+
+  it('20,000 段の入れ子でも、一番深いオブジェクトを parentObjectId で開ける', async () => {
+    type Node = { id: string; objectType: string; objectSchemes?: Node[] };
+    const root: Node = { id: 'n0', objectType: 'group' };
+    let cursor = root;
+    for (let i = 1; i < 20_000; i += 1) {
+      const child: Node = { id: `n${i}`, objectType: 'group' };
+      cursor.objectSchemes = [child];
+      cursor = child;
+    }
+    cursor.objectSchemes = [{ id: 'leaf', objectType: 'text' }];
+    route({
+      state: () =>
+        response({
+          ...stateFixture,
+          pages: [{ id: 'p1', objectSchemes: [root] }],
+        }),
+      preview: noPreview,
+    });
+    const result = await handleOpenDesignEditor({
+      designId: DESIGN,
+      pages: [1],
+      parentObjectId: 'n19999',
+    });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      pages: [{ objects: [{ id: 'leaf' }] }],
+    });
+  });
+
+  it('形の崩れたページを指定したら、空の成功にせずエラーにする', async () => {
+    route({
+      state: () =>
+        response({ ...stateFixture, pages: [null, ...manyPages.pages] }),
+      preview: noPreview,
+    });
+    const result = await handleOpenDesignEditor({
+      designId: DESIGN,
+      pages: [1],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ページ 1 は読めませんでした');
+  });
+
+  it.each([
+    [
+      'ページ直下',
+      { objectOffset: 3 },
+      'objectOffset 3 は範囲外です（1 ページ目のページ直下は 3 件です。objectOffset は 0 から 2 まで）',
+    ],
+    [
+      'parentObjectId の子',
+      { parentObjectId: 'g1', objectOffset: 1 },
+      'objectOffset 1 は範囲外です（1 ページ目の g1 の子は 1 件です。objectOffset は 0 から 0 まで）',
+    ],
+    [
+      '子を持たないオブジェクト',
+      { parentObjectId: 't1', objectOffset: 1 },
+      'objectOffset 1 は範囲外です（1 ページ目の t1 の子は 0 件です。objectOffset は 0 から 0 まで）',
+    ],
+  ])(
+    'objectOffset が%sの件数以上なら、空の成功にせず件数を返して断る',
+    async (_label, scope, message) => {
+      route({
+        state: () =>
+          response({
+            ...stateFixture,
+            pages: [
+              {
+                id: 'p1',
+                objectSchemes: [
+                  { id: 't1', objectType: 'text' },
+                  {
+                    id: 'g1',
+                    objectType: 'group',
+                    objectSchemes: [{ id: 't2', objectType: 'text' }],
+                  },
+                  { id: 't3', objectType: 'text' },
+                ],
+              },
+            ],
+          }),
+        preview: noPreview,
+      });
+      const result = await handleOpenDesignEditor({
+        designId: DESIGN,
+        pages: [1],
+        ...scope,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain(message);
+    },
+  );
+
+  it('parentObjectId が無いオブジェクトならエラーにする', async () => {
+    route({ state: () => response(manyPages), preview: noPreview });
+    const result = await handleOpenDesignEditor({
+      designId: DESIGN,
+      pages: [1],
+      parentObjectId: 'nope',
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(
+      '1 ページ目にオブジェクト nope はありません',
+    );
+  });
+
+  it('続きの取得と 1 ページ目を含まないページの要約では、1 ページ目の画像を描画しない（PRJ-3-3211）', async () => {
+    const withImage = () =>
+      response({
+        outcome: 'success',
+        baseRevision: 'rev-1',
+        pageCount: 4,
+        pages: [{ page: 1, pngBase64: PNG }],
+      });
+    const NOTE = 'プレビュー画像は 1 ページ目の見た目で';
+    route({ state: () => response(manyPages), preview: withImage });
+    // 描画は API がテンプレートを読み直す重い処理。続きを何度も取ると API が詰まりタイムアウトした
+    for (const scope of [
+      { pages: [2] },
+      { pages: [1], objectOffset: 1 },
+      { pages: [1], parentObjectId: manyPages.pages[0].objectSchemes[0].id },
+    ]) {
+      jest.clearAllMocks();
+      const result = await handleOpenDesignEditor({
+        designId: DESIGN,
+        ...scope,
+      });
+      expect(result.isError).toBeUndefined();
+      expect(callsTo('preview')).toHaveLength(0);
+      expect(result.content[0].text).not.toContain(NOTE);
+      // わざと描画しないので、取得の失敗とは書かない
+      expect(result.content[0].text).not.toContain('取得できませんでした');
+      expect(result.content[0].text).toContain('取得の失敗ではありません');
+      expect(result.content.some((c) => c.type === 'image')).toBe(false);
+    }
+    // 既定の要約と、1 ページ目を含む pages では描画する
+    for (const scope of [{}, { pages: [1, 2] }]) {
+      jest.clearAllMocks();
+      const result = await handleOpenDesignEditor({
+        designId: DESIGN,
+        ...scope,
+      });
+      expect(callsTo('preview')).toHaveLength(1);
+      expect(result.content[0].text).not.toContain(NOTE);
+    }
+  });
+
+  it('同じ利用者の同時の呼び出しは、state を上流に 1 回だけ読み、終わったら次は読み直す（PRJ-3-3211）', async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    route({
+      state: () => gate.then(() => response(manyPages)),
+      preview: noPreview,
+    });
+    // ChatGPT は続きを並列に呼ぶことがある（本番で 6 秒間に 14 回。API が詰まり全部タイムアウトした）
+    const calls = [2, 3, 4].map((n) =>
+      handleOpenDesignEditor({ designId: DESIGN, pages: [n] }),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    release();
+    const results = await Promise.all(calls);
+    expect(results.every((r) => r.isError === undefined)).toBe(true);
+    expect(callsTo('state')).toHaveLength(1);
+    // 終わった後の呼び出しは結果を使い回さず、読み直す
+    await handleOpenDesignEditor({ designId: DESIGN, pages: [2] });
+    expect(callsTo('state')).toHaveLength(2);
+  });
+
+  const gated = <T>(value: () => T) => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { handler: () => gate.then(value), release: () => release() };
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  it('同時の既定の open は、確認用描画も上流に 1 回だけ頼む（PRJ-3-3211）', async () => {
+    const preview = gated(() =>
+      response({
+        outcome: 'success',
+        baseRevision: 'rev-1',
+        pageCount: 4,
+        pages: [{ page: 1, pngBase64: PNG }],
+      }),
+    );
+    route({ state: () => response(manyPages), preview: preview.handler });
+    const calls = [1, 2].map(() =>
+      handleOpenDesignEditor({ designId: DESIGN }),
+    );
+    await tick();
+    preview.release();
+    await Promise.all(calls);
+    expect(callsTo('preview')).toHaveLength(1);
+  });
+
+  it('内容か上限が違う確認用描画（open と変更案）は、同時でもまとめない（PRJ-3-3211）', async () => {
+    const preview = gated(() =>
+      response({
+        outcome: 'success',
+        proposed: true,
+        version: 3,
+        baseRevision: 'rev-1',
+        touchedPageIds: ['p1'],
+        createdRefs: [],
+        pageCount: 1,
+        pages: [{ page: 1, pngBase64: PNG }],
+      }),
+    );
+    route({ state: () => response(manyPages), preview: preview.handler });
+    const open = handleOpenDesignEditor({ designId: DESIGN });
+    const proposal = handlePreviewDesignChanges({ designId: DESIGN, batch });
+    await tick();
+    await tick();
+    preview.release();
+    await Promise.all([open, proposal]);
+    const bodies = callsTo('preview').map(([, init]) =>
+      JSON.parse(String(init.body)),
+    );
+    expect(bodies).toHaveLength(2);
+    expect(bodies).toEqual(
+      expect.arrayContaining([
+        { maxPages: 1 },
+        expect.objectContaining({ batch }),
+      ]),
+    );
+  });
+
+  it('上流の失敗は相乗りした呼び出しすべてに返し、次の呼び出しは送り直す（PRJ-3-3211）', async () => {
+    const state = gated(() => response({ message: 'boom' }, 500));
+    route({ state: state.handler, preview: noPreview });
+    const calls = [2, 3].map((n) =>
+      handleOpenDesignEditor({ designId: DESIGN, pages: [n] }),
+    );
+    await tick();
+    state.release();
+    const results = await Promise.all(calls);
+    expect(results.every((r) => r.isError === true)).toBe(true);
+    expect(callsTo('state')).toHaveLength(1);
+    route({ state: () => response(manyPages), preview: noPreview });
+    const next = await handleOpenDesignEditor({ designId: DESIGN, pages: [2] });
+    expect(next.isError).toBeUndefined();
+    expect(callsTo('state')).toHaveLength(2);
+  });
+
+  it('相乗りした呼び出しのテレメトリにも、共有した上流リクエストとその失敗を残す（PRJ-3-3211）', async () => {
+    const state = gated(() => response({ message: 'boom' }, 500));
+    route({ state: state.handler, preview: noPreview });
+    const slots = [createInvocationUpstream(), createInvocationUpstream()];
+    const calls = slots.map((slot, i) =>
+      runWithInvocationUpstream(slot, () =>
+        handleOpenDesignEditor({ designId: DESIGN, pages: [i + 2] }),
+      ),
+    );
+    await tick();
+    state.release();
+    const results = await Promise.all(calls);
+    expect(results.every((r) => r.isError === true)).toBe(true);
+    expect(callsTo('state')).toHaveLength(1);
+    // 相乗りした側も「上流を呼ばずに失敗した」(件数 0) には見えない
+    for (const slot of slots) {
+      expect(slot).toEqual({
+        requestCount: 1,
+        failureCount: 1,
+        last: { status: 500, errorClass: 'HttpError' },
+      });
+    }
+  });
+
+  it('始まってから SHARE_WINDOW_MS を過ぎた読み取りには相乗りしない（別インスタンスでの適用に備える。PRJ-3-3211）', async () => {
+    // 1 本目と 2 本目の上流リクエストを別々のゲートで止める
+    const gates = [
+      gated(() => response(manyPages)),
+      gated(() => response(manyPages)),
+    ];
+    let served = 0;
+    route({ state: () => gates[served++].handler(), preview: noPreview });
+    const now = jest.spyOn(Date, 'now');
+    try {
+      now.mockReturnValue(1_000_000);
+      const first = handleOpenDesignEditor({ designId: DESIGN, pages: [2] });
+      await tick();
+      now.mockReturnValue(1_000_000 + SHARE_WINDOW_MS);
+      const within = handleOpenDesignEditor({ designId: DESIGN, pages: [3] });
+      await tick();
+      expect(callsTo('state')).toHaveLength(1);
+      now.mockReturnValue(1_000_000 + SHARE_WINDOW_MS + 1);
+      const late = handleOpenDesignEditor({ designId: DESIGN, pages: [4] });
+      await tick();
+      expect(callsTo('state')).toHaveLength(2);
+      // 期限切れで置き換えられた古い読み取りが終わっても、新しい読み取りへの相乗りは消えない
+      gates[0].release();
+      await Promise.all([first, within]);
+      const joined = handleOpenDesignEditor({ designId: DESIGN, pages: [2] });
+      await tick();
+      expect(callsTo('state')).toHaveLength(2);
+      gates[1].release();
+      const results = await Promise.all([late, joined]);
+      expect(results.every((r) => r.isError === undefined)).toBe(true);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('apply を始めたら、それより前に始まった読み取りに相乗りさせない（PRJ-3-3211）', async () => {
+    const state = gated(() => response(manyPages));
+    // apply の応答も止め、適用の途中で始まった読み取りを確かめる（完了時の切り離しだけでは通らない）
+    const apply = gated(() =>
+      response({ outcome: 'applied', revision: 'rev-2' }),
+    );
+    route({ state: state.handler, preview: noPreview, apply: apply.handler });
+    const before = handleOpenDesignEditor({ designId: DESIGN, pages: [2] });
+    await tick();
+    const applying = applyDesignOps(WS, DESIGN, {
+      version: 3,
+      executionId: 'exec-1',
+      expectedRevision: 'rev-1',
+      batch: { schemaVersion: 2, operations: [] },
+    });
+    await tick();
+    const during = handleOpenDesignEditor({ designId: DESIGN, pages: [2] });
+    await tick();
+    expect(callsTo('state')).toHaveLength(2);
+    // 適用が終わったら、適用中に始まった読み取り（まだ終わっていない）にも相乗りさせない
+    apply.release();
+    await applying;
+    const after = handleOpenDesignEditor({ designId: DESIGN, pages: [2] });
+    await tick();
+    expect(callsTo('state')).toHaveLength(3);
+    state.release();
+    await Promise.all([before, during, after]);
+  });
+
+  it('別の利用者（認証が違う）の同時の呼び出しは、state をまとめない', async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    route({
+      state: () => gate.then(() => response(manyPages)),
+      preview: noPreview,
+    });
+    mockBearer = 'Bearer user-1';
+    const first = handleOpenDesignEditor({ designId: DESIGN, pages: [2] });
+    await new Promise((r) => setTimeout(r, 0));
+    mockBearer = 'Bearer user-2';
+    const second = handleOpenDesignEditor({ designId: DESIGN, pages: [2] });
+    await new Promise((r) => setTimeout(r, 0));
+    release();
+    await Promise.all([first, second]);
+    expect(callsTo('state')).toHaveLength(2);
+  });
+
+  it('形の崩れたページは omittedPages に数えず、pages で読むよう案内しない', async () => {
+    route({
+      state: () =>
+        response({ ...stateFixture, pages: [manyPages.pages[0], null] }),
+      preview: noPreview,
+    });
+    const result = await handleOpenDesignEditor({ designId: DESIGN });
+    expect(result.structuredContent).not.toHaveProperty('omittedPages');
+    expect(result.structuredContent).toMatchObject({ unreadablePages: [2] });
+    expect(result.content[0].text).toContain(
+      'ページ 2 は形が崩れていて読めません',
+    );
+    expect(result.content[0].text).not.toContain(
+      '今回の要約に入れなかったページ',
+    );
+    // 読めないページしか無いときは、呼び直せば読めるとは書かない
+    expect(result.content[0].text).not.toContain('呼び直すと続きを読めます');
+  });
+
+  it('読めないページの番号を MAX_PAGES 件で切ったときは、全体の数も返す', () => {
+    const summary = summarizeDesignState({
+      ...stateFixture,
+      pages: Array.from({ length: MAX_PAGES + 5 }, () => null),
+      examples: [],
+    } as unknown as Parameters<typeof summarizeDesignState>[0]);
+    expect(summary.unreadablePages).toHaveLength(MAX_PAGES);
+    expect(summary.unreadablePageCount).toBe(MAX_PAGES + 5);
+  });
+
+  it('どのページも読めないときは、ページ番号の抜けた文にしない', async () => {
+    route({
+      state: () => response({ ...stateFixture, pages: [null, null] }),
+      preview: noPreview,
+    });
+    const result = await handleOpenDesignEditor({ designId: DESIGN });
+    expect(result.content[0].text).toContain('2 ページ・読めたページなし');
+    expect(result.content[0].text).not.toContain('ページ中  ページ目');
+  });
+
+  it('objectOffset は pages を 1 ページだけ指定したときに限る', async () => {
+    route({ state: () => response(manyPages), preview: noPreview });
+    const result = await handleOpenDesignEditor({
+      designId: DESIGN,
+      pages: [1, 2],
+      objectOffset: 3,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('1 ページだけ指定したとき');
   });
 });
 
@@ -2408,5 +3693,343 @@ describe('パラメータの作成・編集（PRJ-3-3125）', () => {
     expect(summary.pages[0].objects[0].parameterIds).toEqual([
       `e${MAX_PARAMETERS}`,
     ]);
+  });
+});
+
+/**
+ * モデル向けの ID 要約（PRJ-3-3538）。structuredContent がモデルに渡らないクライアント（2026-12-20 の
+ * claude.ai）でも、content の text だけでページ・オブジェクト・パラメータ（配列の子を含む）の ID を
+ * 読めること（AC-04）。経路（ChatGPT / Claude / 通常 HTTP）によらず同じ handler が載せる
+ * （判断: 全経路に載せる。2026-12-20 kobori）。
+ */
+describe('モデル向けの ID 要約（PRJ-3-3538）', () => {
+  type IdSummary = {
+    designId: string;
+    revision: string;
+    pageCount: number;
+    pages: {
+      id: string;
+      pageNumber: number;
+      objects: {
+        id: string;
+        objectType: string;
+        label?: string;
+        text?: string;
+        textTruncated?: true;
+        x?: number;
+        coordinateSpace?: string;
+        parameterIds?: string[];
+        children?: { id: string }[];
+      }[];
+      omittedObjects?: number;
+      nextObjectOffset?: number;
+    }[];
+    parameters: {
+      id: string;
+      key: string;
+      type: string;
+      label?: string;
+      children?: { id: string; key: string; type: string }[];
+    }[];
+    unreadablePages?: number[];
+    unreadablePageCount?: number;
+  };
+
+  const summaryOf = (result: { content: unknown[] }): IdSummary => {
+    const part = result.content[1] as { type: string; text: string };
+    expect(part.type).toBe('text');
+    return JSON.parse(part.text) as IdSummary;
+  };
+
+  const tableFixture = {
+    ...stateFixture,
+    pages: [
+      {
+        id: 'p1',
+        label: '1ページ',
+        objectSchemes: [
+          { id: 'o1', objectType: 'text', text: '納品書', x: 10, y: 20 },
+          {
+            id: 'o2',
+            objectType: 'table',
+            label: '明細表',
+            x: 10,
+            y: 100,
+            width: 500,
+            height: 200,
+            tableName: 'items',
+          },
+          { id: 'o3', objectType: 'text', text: '{{customer}}', x: 10 },
+        ],
+      },
+    ],
+    objectPositions: [{ pageId: 'p1', id: 'o1', coordinateSpace: 'page' }],
+    examples: [
+      {
+        id: 'items',
+        key: 'items',
+        type: 'array',
+        label: '明細',
+        value: [
+          [
+            { id: 'c1', key: 'itemName', type: 'string', value: '品名A' },
+            { id: 'c2', key: 'quantity', type: 'number', value: 3 },
+          ],
+        ],
+      },
+    ],
+  };
+
+  it('text の JSON だけで pageId・objectId・parameterId・配列の子 ID を取り出せる（AC-04）', async () => {
+    route({
+      state: () => response(tableFixture),
+      preview: () =>
+        response({
+          outcome: 'success',
+          proposed: false,
+          baseRevision: 'rev-1',
+          pageCount: 1,
+          pages: [{ page: 1, pngBase64: PNG }],
+        }),
+    });
+
+    const result = await handleOpenDesignEditor({ designId: DESIGN });
+    const summary = summaryOf(result);
+
+    expect(summary).toMatchObject({
+      designId: DESIGN,
+      revision: 'rev-1',
+      pageCount: 1,
+    });
+    expect(summary.pages.map((page) => page.id)).toEqual(['p1']);
+    expect(summary.pages[0]?.objects.map((object) => object.id)).toEqual([
+      'o1',
+      'o2',
+      'o3',
+    ]);
+    expect(summary.pages[0]?.objects[0]).toMatchObject({
+      objectType: 'text',
+      text: '納品書',
+      x: 10,
+      y: 20,
+      coordinateSpace: 'page',
+    });
+    // 表が参照している配列パラメータ（tableName は key でも解決される）。文言の無い表は label で見分ける
+    expect(summary.pages[0]?.objects[1]).toMatchObject({
+      label: '明細表',
+      parameterIds: ['items'],
+    });
+    expect(summary.parameters).toEqual([
+      {
+        id: 'items',
+        key: 'items',
+        type: 'array',
+        label: '明細',
+        children: [
+          { id: 'c1', key: 'itemName', type: 'string' },
+          { id: 'c2', key: 'quantity', type: 'number' },
+        ],
+      },
+    ]);
+    // 本文は JSON の場所を案内し、「structuredContent にあります」だけで終わらない
+    expect(result.content[0].text).toContain('次のテキストの JSON');
+  });
+
+  it('画像の base64・パラメータの値（サンプルデータ）を含めない', async () => {
+    route({
+      state: () => response(stateFixture),
+      preview: () =>
+        response({
+          outcome: 'success',
+          proposed: false,
+          baseRevision: 'rev-1',
+          pageCount: 1,
+          pages: [{ page: 1, pngBase64: PNG }],
+        }),
+    });
+
+    const result = await handleOpenDesignEditor({ designId: DESIGN });
+    const text = (result.content[1] as { text: string }).text;
+
+    expect(text).not.toContain(PNG);
+    expect(text).not.toContain(SECRET_PARAMETER_VALUE);
+    // 画像はモデル向けにも従来どおり別の image として付く
+    expect(result.content.slice(2)).toEqual([
+      { type: 'image', data: PNG, mimeType: 'image/png' },
+    ]);
+  });
+
+  it('JSON は 1 行で、文言は先頭 40 字までにして長いものは textTruncated を付ける', async () => {
+    const long = 'あ'.repeat(120);
+    route({
+      state: () =>
+        response({
+          ...stateFixture,
+          pages: [
+            {
+              id: 'p1',
+              objectSchemes: [{ id: 'o1', objectType: 'text', text: long }],
+            },
+          ],
+        }),
+      preview: () => response({ outcome: 'failure' }),
+    });
+
+    const result = await handleOpenDesignEditor({ designId: DESIGN });
+    const text = (result.content[1] as { text: string }).text;
+    expect(text).not.toContain('\n');
+    const object = summaryOf(result).pages[0]?.objects[0];
+    expect(object?.text).toBe('あ'.repeat(40));
+    expect(object?.textTruncated).toBe(true);
+  });
+
+  // PR #292 の CodeRabbit の指摘: 末尾が「…」の 41 字の値も 40 字に切る（末尾を除いて数えない）
+  it.each([
+    ['40 字ちょうど', 'あ'.repeat(40), 'あ'.repeat(40), undefined],
+    ['40 字＋末尾の「…」', `${'あ'.repeat(40)}…`, 'あ'.repeat(40), true],
+    [
+      '39 字＋末尾の「…」',
+      `${'あ'.repeat(39)}…`,
+      `${'あ'.repeat(39)}…`,
+      undefined,
+    ],
+  ])(
+    '%s の文言・ラベルは 40 字以内にする',
+    async (_l, value, expected, truncated) => {
+      route({
+        state: () =>
+          response({
+            ...stateFixture,
+            pages: [
+              {
+                id: 'p1',
+                objectSchemes: [
+                  { id: 'o1', objectType: 'text', label: value, text: value },
+                ],
+              },
+            ],
+            examples: [{ id: 'e1', key: 'k', type: 'string', label: value }],
+          }),
+        preview: () => response({ outcome: 'failure' }),
+      });
+
+      const result = await handleOpenDesignEditor({ designId: DESIGN });
+      const summary = summaryOf(result);
+      const object = summary.pages[0]?.objects[0];
+
+      expect(object?.text).toBe(expected);
+      expect(object?.label).toBe(expected);
+      expect(object?.textTruncated).toBe(truncated);
+      expect(summary.parameters[0]?.label).toBe(expected);
+    },
+  );
+
+  it('要約の上限を超えたオブジェクトは並べず、省いた件数と続きの位置を書く', async () => {
+    const count = MAX_OBJECTS_PER_PAGE + 5;
+    route({
+      state: () =>
+        response({
+          ...stateFixture,
+          pages: [
+            {
+              id: 'p1',
+              objectSchemes: Array.from({ length: count }, (_, i) => ({
+                id: `o${i}`,
+                objectType: 'text',
+                text: `${i}`,
+              })),
+            },
+          ],
+        }),
+      preview: () => response({ outcome: 'failure' }),
+    });
+
+    const result = await handleOpenDesignEditor({ designId: DESIGN });
+    const page = summaryOf(result).pages[0];
+
+    expect(page?.objects).toHaveLength(MAX_OBJECTS_PER_PAGE);
+    expect(page?.omittedObjects).toBe(5);
+    expect(page?.nextObjectOffset).toBe(MAX_OBJECTS_PER_PAGE);
+    // structuredContent の要約と同じ範囲（ID 要約だけが多く・少なく並べない）
+    const structuredPages = result.structuredContent?.['pages'] as {
+      objects: { id: string }[];
+    }[];
+    expect(page?.objects.map((object) => object.id)).toEqual(
+      structuredPages[0]?.objects.map((object) => object.id),
+    );
+  });
+
+  it('読めないページが上限を超えたら、全体の数（unreadablePageCount）も載せる', async () => {
+    route({
+      state: () =>
+        response({
+          ...stateFixture,
+          pages: [
+            { id: 'p1', objectSchemes: [] },
+            ...Array.from({ length: MAX_PAGES + 2 }, () => null),
+          ],
+        }),
+      preview: () => response({ outcome: 'failure' }),
+    });
+
+    const result = await handleOpenDesignEditor({ designId: DESIGN });
+    const summary = summaryOf(result);
+
+    expect(summary.unreadablePages).toHaveLength(MAX_PAGES);
+    expect(summary.unreadablePageCount).toBe(MAX_PAGES + 2);
+  });
+
+  it('オブジェクト 0 件・パラメータ 0 件でも空配列の要約を返す', async () => {
+    route({
+      state: () =>
+        response({
+          ...stateFixture,
+          pages: [{ id: 'p1', objectSchemes: [] }],
+          examples: [],
+        }),
+      preview: () => response({ outcome: 'failure' }),
+    });
+
+    const result = await handleOpenDesignEditor({ designId: DESIGN });
+    const summary = summaryOf(result);
+
+    expect(summary.pages).toEqual([{ id: 'p1', pageNumber: 1, objects: [] }]);
+    expect(summary.parameters).toEqual([]);
+  });
+
+  it('失敗（error の結果）には要約を付けず、既存のエラー文だけを返す', async () => {
+    route({ state: () => response({ message: 'not found' }, 404) });
+
+    const result = await withErrorView(handleOpenDesignEditor)({
+      designId: DESIGN,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toHaveLength(1);
+    expect(result.structuredContent?.['view']).toBe('error');
+  });
+
+  it('structuredContent の形は変えない（ウィジェットが読む。ID 要約は content にだけ載る）', async () => {
+    route({
+      state: () => response(stateFixture),
+      preview: () => response({ outcome: 'failure' }),
+    });
+
+    const result = await handleOpenDesignEditor({ designId: DESIGN });
+
+    expect(Object.keys(result.structuredContent ?? {}).sort()).toEqual(
+      [
+        'designId',
+        'editorUrl',
+        'pageCount',
+        'pageSize',
+        'pages',
+        'parameters',
+        'previewAvailable',
+        'revision',
+        'version',
+        'view',
+      ].sort(),
+    );
   });
 });

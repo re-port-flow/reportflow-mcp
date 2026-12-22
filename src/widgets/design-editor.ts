@@ -32,8 +32,7 @@
  * ブリッジが行う（PRJ-3-2694）。`window.openai` があればそちらを優先する（`api()`）。
  */
 import { MCP_APP_BRIDGE_JS } from './mcp-app-bridge';
-
-export const DESIGN_EDITOR_WIDGET_URI = 'ui://widget/design-editor.html';
+import { versionedWidgetUri } from './widget-uri';
 
 export const DESIGN_EDITOR_WIDGET_HTML = `<div id="reportflow-design-editor" style="font-family:system-ui,-apple-system,sans-serif;font-size:14px;line-height:1.5"></div>
 <script>
@@ -205,12 +204,66 @@ ${MCP_APP_BRIDGE_JS}
   }
 
   /** ツール結果（structuredContent と _meta）から表示用の状態を作る */
+  // open_design_editor を pages・objectOffset・parentObjectId で絞って開いたときの範囲（PRJ-3-3211）。
+  // 読み直す（reload）ときに同じ範囲で開き直す。既定の要約で開いたときは null
+  var openScope = null;
+
+  // 範囲を持つのは、モデル（または読み直し）が pages を渡して絞って開いたときだけ。
+  // 上限だけで omittedPages が付いた既定の要約は範囲を持たない（ページを消す適用のあとに範囲外にならないように）
+  function scopeOf(structured, toolInput) {
+    if (!toolInput || typeof toolInput !== 'object' || !Array.isArray(toolInput.pages)) return null;
+    var pages = Array.isArray(structured.pages) ? structured.pages : [];
+    var numbers = pages
+      .map(function (page) { return page && page.pageNumber; })
+      .filter(function (n) { return typeof n === 'number'; });
+    var first = pages[0] || {};
+    if (!numbers.length) return null;
+    var scope = { designId: structured.designId, pages: numbers };
+    if (numbers.length === 1 && typeof first.objectOffset === 'number') scope.objectOffset = first.objectOffset;
+    if (numbers.length === 1 && typeof first.parentObjectId === 'string') scope.parentObjectId = first.parentObjectId;
+    return scope;
+  }
+
+  /** 用紙の大きさの変更案（mm）。幅・高さの両方が数のときだけ（PRJ-3-3379） */
+  function pageSizeMm(value) {
+    return value && typeof value === 'object' && typeof value.widthMm === 'number' && typeof value.heightMm === 'number'
+      ? { widthMm: value.widthMm, heightMm: value.heightMm }
+      : null;
+  }
+
+  /** API の用紙の大きさ（pt） */
+  function pageSizePt(value) {
+    return value && typeof value === 'object' && typeof value.widthPt === 'number' && typeof value.heightPt === 'number'
+      ? { widthPt: value.widthPt, heightPt: value.heightPt }
+      : null;
+  }
+
+  /** ツール入力の変更案。用紙の大きさだけの変更は、サーバーと同じく操作 0 件の batch として扱う */
+  function inputBatch(input) {
+    if (!input || typeof input !== 'object') return null;
+    if (input.batch && typeof input.batch === 'object') return input.batch;
+    return pageSizeMm(input.pageSize) ? { schemaVersion: 2, operations: [] } : null;
+  }
+
+  /** 用紙の大きさの変更の説明。変更前の大きさが分かれば並べる（pt の整数から戻すので mm は四捨五入） */
+  function pageSizeLabel(size, base) {
+    var to = size.widthMm + '×' + size.heightMm + 'mm';
+    if (!base) return to;
+    var mm = function (pt) { return Math.round(pt * 25.4 / 72); };
+    return mm(base.widthPt) + '×' + mm(base.heightPt) + 'mm → ' + to;
+  }
+
   function fromResult(structured, meta, toolInput) {
     if (!structured || typeof structured !== 'object') return null;
     var m = metaOf(meta);
     var preview = m[PREVIEW_KEY] && Array.isArray(m[PREVIEW_KEY].pages) ? m[PREVIEW_KEY].pages : [];
     var proposal = m[PROPOSAL_KEY] && m[PROPOSAL_KEY].batch ? m[PROPOSAL_KEY].batch
-      : (toolInput && toolInput.batch ? toolInput.batch : null);
+      : inputBatch(toolInput);
+    // batch と同じ所から読む（_meta が届いたのにツール入力の大きさを混ぜない）
+    var proposedSize = pageSizeMm(m[PROPOSAL_KEY] && m[PROPOSAL_KEY].batch
+      ? m[PROPOSAL_KEY].pageSize
+      : toolInput && toolInput.pageSize);
+    if (structured && structured.view === 'current') openScope = scopeOf(structured, toolInput);
     return {
       // 中身が捨てられた結果は「現在のテンプレート（画像なし）」に見せず、取り直す（PRJ-3-3211）
       kind: isTruncated(structured) ? 'truncated' : structured.view,
@@ -229,6 +282,9 @@ ${MCP_APP_BRIDGE_JS}
       editorUrl: structured.editorUrl,
       pages: Array.isArray(structured.pages) ? structured.pages : [],
       batch: proposal,
+      // 用紙の大きさの変更案（mm）と、変更前の大きさ（pt）
+      pageSize: proposedSize,
+      basePageSize: pageSizePt(structured.basePageSize),
       executionId: null,
       // view=rejected（変更案の検証エラー）と view=error（開く・プレビューの失敗）の理由
       error: structured.error && typeof structured.error === 'object' ? structured.error : null,
@@ -238,6 +294,8 @@ ${MCP_APP_BRIDGE_JS}
       // create_blank_design の作成そのものの失敗（'unknown' = 作られたか不明 / 'not_created'）
       createOutcome: typeof structured.createOutcome === 'string' ? structured.createOutcome : null,
       earlierMayExist: structured.earlierMayExist === true,
+      // 変更するページの画像を画面に載せられなかったときの案内（PRJ-3-3211）
+      pagesNote: typeof structured.pagesNote === 'string' ? structured.pagesNote : '',
       images: preview.filter(function (p) {
         return p && typeof p.pngBase64 === 'string' && BASE64.test(p.pngBase64);
       })
@@ -260,13 +318,18 @@ ${MCP_APP_BRIDGE_JS}
     return h.toString(16);
   }
 
-  /** 変更案の識別子（designId・baseRevision・batch のハッシュ）。文言そのものは含めない */
+  /** 識別子に足す用紙の大きさ。変えない変更案の識別子は以前と同じにする（保存済みの記録と合うように） */
+  function sizeKeyOf(v) {
+    return v.pageSize ? [[v.pageSize.widthMm, v.pageSize.heightMm]] : [];
+  }
+
+  /** 変更案の識別子（designId・baseRevision・batch・用紙の大きさのハッシュ）。文言そのものは含めない */
   function proposalKey(v) {
     if (!v || !v.batch) return null;
     // 取り直した変更案（PRJ-3-3211）は、元のホストの結果（truncated）の識別子で数える
     if (typeof v.hostKey === 'string') return v.hostKey;
     // 同じ baseRevision の別の変更案と取り違えないための目印
-    var h = hashOf([v.designId, v.baseRevision, v.batch]);
+    var h = hashOf([v.designId, v.baseRevision, v.batch].concat(sizeKeyOf(v)));
     return h === null ? null : String(v.baseRevision) + ':' + h;
   }
 
@@ -276,7 +339,7 @@ ${MCP_APP_BRIDGE_JS}
    */
   function truncatedKey(v) {
     if (!v || v.kind !== 'truncated' || !v.batch) return null;
-    var h = hashOf([v.designId, v.batch]);
+    var h = hashOf([v.designId, v.batch].concat(sizeKeyOf(v)));
     return h === null ? null : 'truncated:' + h;
   }
 
@@ -295,7 +358,11 @@ ${MCP_APP_BRIDGE_JS}
     var key = hostProposal;
     if (ws && typeof ws === 'object' && v.kind === 'truncated' && ws.recoveredProposal === key &&
         typeof ws.recoveredBaseRevision === 'string') {
-      recovered = { key: key, baseRevision: ws.recoveredBaseRevision };
+      recovered = {
+        key: key,
+        baseRevision: ws.recoveredBaseRevision,
+        basePageSize: pageSizePt(ws.recoveredBasePageSize)
+      };
     }
     if (!ws || typeof ws !== 'object' || !key || ws.settledProposal !== key) return v;
     if (ws.settledAction !== 'applied' && ws.settledAction !== 'discarded') return v;
@@ -399,22 +466,22 @@ ${MCP_APP_BRIDGE_JS}
       applied: '反映した変更:',
       discarded: '破棄した変更案の中身（反映していません）:'
     };
-    if (changes.length) lines.push(CHANGES_HEADING[lastAction] || '変更:');
+    if (changes.length || view.pageSize) lines.push(CHANGES_HEADING[lastAction] || '変更:');
+    if (view.pageSize) lines.push('- 用紙の大きさを ' + pageSizeLabel(view.pageSize, null) + ' に変更（全ページ）');
     changes.forEach(function (c) { lines.push(changeLine(c)); });
     if (summarized.omitted) lines.push('- ほか ' + summarized.omitted + ' 件（省略）');
     lines.push('続けて編集するときは、open_design_editor で最新の状態を読み直してから変更案を作ってください。');
-    return {
-      text: lines.join('\\n'),
-      structured: {
-        source: 'reportflow-design-editor',
-        designId: view.designId,
-        version: view.version,
-        revision: revision,
-        lastAction: lastAction,
-        changes: changes,
-        omittedChanges: summarized.omitted
-      }
+    var structured = {
+      source: 'reportflow-design-editor',
+      designId: view.designId,
+      version: view.version,
+      revision: revision,
+      lastAction: lastAction,
+      changes: changes,
+      omittedChanges: summarized.omitted
     };
+    if (view.pageSize) structured.pageSize = view.pageSize;
+    return { text: lines.join('\\n'), structured: structured };
   }
 
   /** 取り直した変更案の baseRevision を、ほかの widgetState を変えずに残す */
@@ -430,6 +497,7 @@ ${MCP_APP_BRIDGE_JS}
     for (k in prev) if (Object.prototype.hasOwnProperty.call(prev, k)) pc[k] = prev[k];
     pc.recoveredProposal = recovered.key;
     pc.recoveredBaseRevision = recovered.baseRevision;
+    pc.recoveredBasePageSize = recovered.basePageSize;
     out.privateContent = pc;
     api().setWidgetState(out);
   }
@@ -450,7 +518,8 @@ ${MCP_APP_BRIDGE_JS}
           settledProposal: settled ? settled.key : null,
           settledAction: settled ? settled.action : null,
           recoveredProposal: recovered ? recovered.key : null,
-          recoveredBaseRevision: recovered ? recovered.baseRevision : null
+          recoveredBaseRevision: recovered ? recovered.baseRevision : null,
+          recoveredBasePageSize: recovered ? recovered.basePageSize : null
         }
       });
     }
@@ -484,10 +553,17 @@ ${MCP_APP_BRIDGE_JS}
     });
   }
 
-  function reload(note) {
+  function reload(note, droppedScope) {
     if (!view) return;
     var startKey = hostOutputKey();
-    call('open_design_editor', { designId: view.designId }, function (result) {
+    var args = { designId: view.designId };
+    // 範囲は開いたテンプレートのものだけ使う（別のテンプレートの結果が来たら既定の要約で開く）
+    if (!droppedScope && openScope && openScope.designId === view.designId) {
+      args.pages = openScope.pages;
+      if (openScope.objectOffset !== undefined) args.objectOffset = openScope.objectOffset;
+      if (openScope.parentObjectId !== undefined) args.parentObjectId = openScope.parentObjectId;
+    }
+    call('open_design_editor', args, function (result) {
       // 呼び出しの間にホストが新しいツール結果を届けたら、そちらを優先して古い取り直しの結果を捨てる
       if (hostOutputKey() !== startKey) {
         render();
@@ -496,19 +572,29 @@ ${MCP_APP_BRIDGE_JS}
       // 読み直しに失敗したときは今の表示（「読み直す」ボタンを含む）を残し、理由だけを出す。
       // 失敗の結果で view を置き換えると designId が消えて再試行できなくなる
       if (result.isError) {
+        // 範囲を付けた読み直しが失敗したら（適用でページやグループが消えたなど）、範囲を外して既定の要約で読み直す
+        // 範囲（openScope）は、既定の範囲での読み直しが成功したときに fromResult が外す。
+        // 一時的な失敗で既定の範囲の読み直しも失敗したら、範囲を残す（次の「読み直す」でまた範囲付きで試す）
+        if (args.pages) {
+          reload(note, true);
+          return;
+        }
         var why = textOf(result) || '読み直せませんでした。';
         // 直前の操作の結果（「変更を反映しました。」など）を消さずに、読み直しの失敗を添える
         message = note ? note + '（最新の表示を読み込めませんでした: ' + why + '）' : why;
         render();
         return;
       }
-      var next = fromResult(structuredOf(result), result, null);
+      var next = fromResult(structuredOf(result), result, args);
       if (next) {
         view = next;
         viewFromHost = false;
         drafts = {};
       }
-      message = note || '';
+      // 範囲を外したことは、既定の範囲で読み直せたときにだけ伝える
+      message = droppedScope
+        ? (note ? note + ' ' : '') + '前に開いた範囲を読めなかったので、既定の範囲で読み直しました。'
+        : note || '';
       render();
     });
   }
@@ -520,8 +606,17 @@ ${MCP_APP_BRIDGE_JS}
   function recover() {
     if (!view || view.kind !== 'truncated' || typeof view.designId !== 'string' || !view.designId) return;
     var input = api().toolInput;
-    var batch = input && typeof input === 'object' && input.batch && typeof input.batch === 'object' ? input.batch : null;
+    var batch = inputBatch(input);
     if (!batch) {
+      // ツール入力に pages などがあれば、同じ範囲で取り直す（捨てられた結果からは範囲を読めない）
+      if (input && typeof input === 'object' && Array.isArray(input.pages)) {
+        openScope = { designId: view.designId, pages: input.pages };
+        if (typeof input.objectOffset === 'number') openScope.objectOffset = input.objectOffset;
+        if (typeof input.parentObjectId === 'string') openScope.parentObjectId = input.parentObjectId;
+      } else {
+        // ツール入力が既定の範囲なら、前に開いた範囲を引き継がない
+        openScope = null;
+      }
       reload('');
       return;
     }
@@ -529,26 +624,34 @@ ${MCP_APP_BRIDGE_JS}
     // 取り直した変更案を、元のホストの結果の変更案として片付けられるようにする
     var hostKey = truncatedKey(view);
     var startKey = hostOutputKey();
-    call('preview_design_changes', { designId: designId, batch: batch }, function (result) {
+    var previewArgs = { designId: designId };
+    // サーバーは操作 0 件の batch を受け付けないので、用紙の大きさだけのときは付けない
+    if (input.batch) previewArgs.batch = input.batch;
+    if (pageSizeMm(input.pageSize)) previewArgs.pageSize = pageSizeMm(input.pageSize);
+    call('preview_design_changes', previewArgs, function (result) {
       // 呼び出しの間にホストが新しいツール結果を届けたら、そちらを優先して古い取り直しの結果を捨てる
       if (hostOutputKey() !== startKey) {
         render();
         return;
       }
-      var next = fromResult(structuredOf(result), result, { designId: designId, batch: batch });
+      var next = fromResult(structuredOf(result), result, previewArgs);
       if (next && next.kind !== 'truncated') {
         if (next.kind === 'proposal' && hostKey) {
           next.hostKey = hostKey;
           if (recovered && recovered.key === hostKey) {
-            // 前に取り直したときと revision が違う。古い変更案を最新の上で適用させない
-            if (recovered.baseRevision !== next.baseRevision) {
+            // 前に取り直したときと revision か用紙の大きさが違う（用紙の変更では revision が変わらない）。
+            // 古い変更案を最新の上で適用させない
+            var before = recovered.basePageSize;
+            var now = next.basePageSize;
+            if (recovered.baseRevision !== next.baseRevision ||
+                (before && now && (before.widthPt !== now.widthPt || before.heightPt !== now.heightPt))) {
               message = 'テンプレートが変更されたため、この変更案は古くなっています（反映されていません）。' +
                 '会話で変更案を作り直してください。';
               render();
               return;
             }
           } else if (typeof next.baseRevision === 'string') {
-            recovered = { key: hostKey, baseRevision: next.baseRevision };
+            recovered = { key: hostKey, baseRevision: next.baseRevision, basePageSize: next.basePageSize };
             persistRecovered();
           }
         }
@@ -607,14 +710,16 @@ ${MCP_APP_BRIDGE_JS}
     if (!view.executionId) view.executionId = newExecutionId();
     // 以後この view はウィジェットの状態（executionId）を持つので、set_globals で作り直さない
     viewFromHost = false;
-    call('apply_design_changes', {
+    var args = {
       designId: view.designId,
       version: view.version,
       expectedRevision: view.baseRevision,
       executionId: view.executionId,
       batch: view.batch,
       proposalToken: view.proposalToken
-    }, function (result) {
+    };
+    if (view.pageSize) args.pageSize = view.pageSize;
+    call('apply_design_changes', args, function (result) {
       var s = structuredOf(result) || {};
       if (!result.isError && s.view === 'applied') {
         var appliedBatch = view.batch;
@@ -640,7 +745,22 @@ ${MCP_APP_BRIDGE_JS}
       root.appendChild(el('div', 'プレビュー画像はありません。', 'color:#6b7280;margin:8px 0'));
       return;
     }
+    // 変更するページを先に並べるので、1 ページ目だけのとき以外はページ番号を見せる（PRJ-3-3211）
+    // pages で 1 ページ目以外を要約したとき（open_design_editor の pages）は、下の編集欄と画像のページが
+    // 違うので、画像のページ番号と、編集欄が別のページだという注記を出す（PRJ-3-3211）
+    var imagePages = view.images.map(function (p) { return p.page; });
+    var summarized = view.pages
+      .map(function (page) { return page && page.pageNumber; })
+      .filter(function (n) { return typeof n === 'number'; });
+    // 画像のページが要約したページに 1 つも無いとき（pages で別のページを指定したとき）だけ注記する。
+    // pages を指定しない既定の要約は 1 ページ目を含むので、以前と同じ表示になる
+    var mismatch = summarized.length > 0 && summarized.every(function (n) { return imagePages.indexOf(n) < 0; });
+    var labelPages = view.images.length > 1 || view.images[0].page !== 1 || mismatch;
+    if (mismatch) {
+      root.appendChild(el('div', '画像は ' + imagePages.join(', ') + ' ページ目の見た目です（下の内容は ' + summarized.join(', ') + ' ページ目）。', 'color:#92400e;margin:8px 0'));
+    }
     view.images.forEach(function (p) {
+      if (labelPages) root.appendChild(el('div', p.page + ' ページ目', 'font-size:12px;color:#6b7280;margin-top:8px'));
       var img = document.createElement('img');
       img.setAttribute('alt', (view.kind === 'proposal' ? '変更案のプレビュー ' : 'プレビュー ') + p.page + ' ページ');
       // サーバーは縮小した JPEG を返す（PRJ-3-3211）。キー名は以前の版との互換のため pngBase64 のまま
@@ -653,6 +773,8 @@ ${MCP_APP_BRIDGE_JS}
   function renderTextEditor(root) {
     var inputs = [];
     view.pages.forEach(function (page) {
+      // parentObjectId で開いた要約の objects はグループの子（ページ直下ではない）ので、編集欄にしない（PRJ-3-3211）
+      if (page.parentObjectId) return;
       (Array.isArray(page.objects) ? page.objects : []).forEach(function (o) {
         // ページ直下のテキストだけ。上限で切った文言は書き戻すと欠けるので編集させない
         if (!o || o.objectType !== 'text' || typeof o.text !== 'string' || o.textTruncated) return;
@@ -758,6 +880,10 @@ ${MCP_APP_BRIDGE_JS}
 
     if (view.kind === 'proposal') {
       root.appendChild(el('div', '変更案（まだ反映されていません）', 'font-weight:600'));
+      if (view.pageSize) {
+        root.appendChild(el('div', '用紙の大きさ: ' + pageSizeLabel(view.pageSize, view.basePageSize) + '（全ページに適用されます）', 'margin:8px 0'));
+      }
+      if (view.pagesNote) root.appendChild(el('div', view.pagesNote, 'color:#92400e;margin:8px 0'));
       renderImages(root);
       // 署名の無い変更案は API に届かないので「適用」を出さない
       if (view.batch && view.proposalToken) root.appendChild(button('適用', apply, true));
@@ -844,3 +970,9 @@ ${MCP_APP_BRIDGE_JS}
   bridge.subscribe(onHostChange);
 })();
 </script>`;
+
+/** 中身が変わると変わる URI（ChatGPT の widget キャッシュを更新させるため。widget-uri.ts） */
+export const DESIGN_EDITOR_WIDGET_URI = versionedWidgetUri(
+  'design-editor',
+  DESIGN_EDITOR_WIDGET_HTML,
+);

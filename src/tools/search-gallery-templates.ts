@@ -4,18 +4,32 @@ import {
   GalleryTemplateItem,
 } from '../gallery-client.js';
 import { HttpError } from '../http.js';
-import { COPY_PERMISSION_NOTE } from './copy-gallery-template.js';
+import {
+  COPY_PERMISSION_FACT,
+  COPY_PERMISSION_NOTE,
+} from './copy-gallery-template.js';
 import { TEMPLATE_GALLERY_SITE_URL } from '../config.js';
 import type { GallerySearchObservation } from '../telemetry/gallery-demand.js';
 import { isQueryRecordable } from '../telemetry/gallery-demand.js';
 import { matchGalleryQuery, splitQueryTerms } from './gallery-query-match.js';
+import {
+  GALLERY_ACCESS_NOTE_HTTP,
+  GALLERY_ACCESS_NOTE_STDIO,
+} from './gallery-access-note.js';
+
+/** 説明本文。認証の要否の一文だけを接続の種類で差し替える (PRJ-3-3341)。 */
+const searchGalleryDescription = (accessNote: string): string =>
+  `公開テンプレートギャラリーから、まだワークスペースに取り込んでいないテンプレートをキーワードで探します（${accessNote}）。` +
+  '検索語は空白で区切った語ごとに、タイトル・説明・タグ・カテゴリの部分一致で照合し（大文字小文字は区別しない）、すべての語に一致した候補を items に返します（pdf・template など、どのテンプレートにも出てくる汎用的な語は一致しなくてもかまいません）。quotation・resume など一部の英語の語は、同じ種類の日本語・別表記のテンプレート（見積・職務経歴書など）にも一致します。すべての語に一致する候補が無いときは、一部の語だけに一致した候補を「部分一致」として partialMatches に別枠で返します（items と matchedCount には含めません）。各候補は slug・title・description・category・tags・thumbnailUrl・duplicateCount を持ちます。ワークスペース内の既存テンプレートは対象外です（list_templates / search が対象にします）。このツールが返す slug では PDF を出力できません。PDF の出力に使えるのは、copy_gallery_template でワークスペースへ複製したあとの designId です。' +
+  COPY_PERMISSION_FACT;
 
 /**
  * 公開テンプレートギャラリー (templates.re-port-flow.com 掲載分) の検索ツール。
  *
  * 既存の `search` / `list_templates` (ワークスペース内デザイン) とは対象が別:
  * こちらは「まだワークスペースに取り込んでいない」公開テンプレートを探す。
- * 公開 API のため認証不要 (トークン未取得でも呼べる)。
+ * 公開 API を呼ぶので、stdio では認証前でも呼べる。HTTP は `tools/call` を
+ * 認証で保護しているので連携が要る (説明の書き分けは gallery-access-note.ts)。
  *
  * 公開一覧 API にはテキスト検索パラメータが無い (category / tags / cursor /
  * limit / sort のみ。reposts-api TemplateListReq 実測) ため、ページを取得して
@@ -25,9 +39,10 @@ import { matchGalleryQuery, splitQueryTerms } from './gallery-query-match.js';
  */
 export const searchGalleryTemplatesTool = {
   name: 'search_gallery_templates',
-  description:
-    '公開テンプレートギャラリーから、まだワークスペースに取り込んでいないテンプレートをキーワードで探します（認証不要）。検索語は空白で区切った語ごとに、タイトル・説明・タグ・カテゴリの部分一致で照合し（大文字小文字は区別しない）、すべての語に一致した候補を items に返します（pdf・template など、どのテンプレートにも出てくる汎用的な語は一致しなくてもかまいません）。quotation・resume など一部の英語の語は、同じ種類の日本語・別表記のテンプレート（見積・職務経歴書など）にも一致します。すべての語に一致する候補が無いときは、一部の語だけに一致した候補を「部分一致」として partialMatches に別枠で返します（items と matchedCount には含めません）。各候補は slug・title・description・category・tags・thumbnailUrl・duplicateCount を持ちます。ワークスペース内の既存テンプレートを探す場合はこのツールではなく list_templates / search を使ってください。重要: このツールが返す slug では PDF を出力できません。先に copy_gallery_template で自分のワークスペースへ複製し、返された designId を get_design_parameters / generate_pdf_sync に渡してください。' +
-    COPY_PERMISSION_NOTE,
+  /** stdio 向け。 */
+  description: searchGalleryDescription(GALLERY_ACCESS_NOTE_STDIO),
+  /** HTTP 向け (PRJ-3-3341)。 */
+  httpDescription: searchGalleryDescription(GALLERY_ACCESS_NOTE_HTTP),
 };
 
 /** 1 回の検索で走査する公開テンプレートの上限 (100 件/ページ × 3 ページ) */

@@ -4,7 +4,7 @@ import { downloadErrorResult } from './download-errors.js';
 export const downloadZipTool = {
   name: 'download_zip',
   description:
-    'generate_pdfs_asyncで出力したPDFをまとめたZIPファイルをダウンロードします。requestIdを指定し、ローカルのZIPファイルパスを返します。outputDir を指定するとそのディレクトリに、未指定の場合は現在の作業ディレクトリに保存します。まだ生成中の場合はダウンロードせず FILE_NOT_READY と再試行までの秒数 (retryAfterSeconds) を返すので、その秒数をおいて再度呼び出してください。生成が失敗している場合は FILE_GENERATION_FAILED を返します (get_generation_status で理由を確認)。',
+    'generate_pdfs_asyncで出力したPDFをまとめたZIPファイルをダウンロードします。requestIdを指定し、ローカルのZIPファイルパスを返します。outputDir を指定するとそのディレクトリに、未指定の場合は現在の作業ディレクトリに保存します。まだ生成中の場合はダウンロードせず FILE_NOT_READY と再試行までの秒数 (retryAfterSeconds) を返します。生成が失敗している場合は FILE_GENERATION_FAILED を返します (理由は get_generation_status で確認できます)。',
 };
 
 export type DownloadZipInput = {

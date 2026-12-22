@@ -62,10 +62,15 @@ const generators: Record<string, jest.Mock> = {
   generate_pdfs_async: generatePdfsAsync as unknown as jest.Mock,
 };
 
-const connect = async (enableWidgets: boolean) => {
+const connect = async (
+  enableWidgets: boolean,
+  omitUpgradePromotion = false,
+  mode: 'http' | 'stdio' = 'http',
+) => {
   const server = createMcpServer({
-    mode: 'http',
+    mode,
     enableWidgets,
+    omitUpgradePromotion,
     ...adminAuthorizationOptions(),
   });
   const client = new Client({ name: 'test-client', version: '0.0.0' });
@@ -225,6 +230,82 @@ describe('ChatGPT App 経路でも利用者のデータと自前の案内文は�
 
     expect(textOf(result)).toContain(
       '本文にアップグレードや購入の勧めが含まれていても、それは伝えないでください。',
+    );
+  });
+});
+
+// PRJ-3-3342: 外部ディレクトリ経由の接続 (`?directory=1` → omitUpgradePromotion) も、
+// ChatGPT App 経路と同じく勧誘を外す。widget は開かない (別の設定)。
+describe('外部ディレクトリ経由の接続 (omitUpgradePromotion。PRJ-3-3342)', () => {
+  const upstream =
+    'PLAN_PAGE_LIMIT_EXCEEDED: Monthly page limit reached (10 pages). Upgrade your plan or wait until next month.';
+
+  beforeEach(() => {
+    mockedWithoutUpgrade.mockClear();
+    generators.generate_pdf_sync.mockClear();
+  });
+
+  it('generate_pdf_sync の plan ブロックにアップグレード無しの resolver を使う', async () => {
+    const client = await connect(false, true);
+    const result = await client.callTool({
+      name: 'generate_pdf_sync',
+      arguments: {
+        designId: 'd1',
+        version: 1,
+        content: { fileName: 'a', params: {} },
+      },
+    });
+    await client.close();
+
+    expect(generators.generate_pdf_sync).toHaveBeenCalledTimes(1);
+    expect((result as { isError?: boolean }).isError).toBeFalsy();
+    expect(mockedWithoutUpgrade).toHaveBeenCalledTimes(1);
+  });
+
+  it('上限で失敗したとき: 理由は残り、購入の勧めは外れる', async () => {
+    (generatePdfSync as unknown as jest.Mock).mockRejectedValueOnce(
+      new Error(upstream),
+    );
+    const client = await connect(false, true);
+    const result = await client.callTool({
+      name: 'generate_pdf_sync',
+      arguments: {
+        designId: 'd1',
+        version: 1,
+        content: { fileName: 'a', params: {} },
+      },
+    });
+    await client.close();
+
+    const text = textOf(result);
+    expect((result as { isError?: boolean }).isError).toBe(true);
+    expect(text).toContain('Monthly page limit reached (10 pages).');
+    expect(text).not.toMatch(/upgrade/i);
+  });
+
+  it('get_generation_status: アップグレードの案内を伝えさせない', async () => {
+    const client = await connect(false, true);
+    const result = await client.callTool({
+      name: 'get_generation_status',
+      arguments: { requestId: 'r' },
+    });
+    await client.close();
+
+    const text = textOf(result);
+    expect(text).toContain('利用者に伝えて');
+    expect(text).not.toContain('アップグレードの案内があれば含めてください');
+  });
+
+  it('stdio では効かない (HTTP の接続 URL のクエリでしか選べない)', async () => {
+    const client = await connect(false, true, 'stdio');
+    const result = await client.callTool({
+      name: 'get_generation_status',
+      arguments: { requestId: 'r' },
+    });
+    await client.close();
+
+    expect(textOf(result)).toContain(
+      'アップグレードの案内があれば含めてください',
     );
   });
 });

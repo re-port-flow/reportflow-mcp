@@ -17,7 +17,7 @@
 import type { TelemetryClient } from './telemetry/index.js';
 import {
   capabilitiesForRole,
-  isPaidPlanCapability,
+  isPlanGatedCapability,
   requiredCapabilityForTool,
   roleCapabilityFor,
   type WorkspaceCapability,
@@ -39,7 +39,20 @@ export const TOOL_DENIED_EVENT = 'integration.mcp.tool_denied';
  */
 export type ToolContentBlock =
   | { type: 'text'; text: string }
-  | { type: 'image'; data: string; mimeType: string };
+  | { type: 'image'; data: string; mimeType: string }
+  // 埋め込みリソースと resource_link（MCP 2026-07-28 Tools。PRJ-3-3210 の PDF 返却の検証で使う）
+  | {
+      type: 'resource';
+      resource: { uri: string; mimeType: string; blob: string };
+    }
+  | {
+      type: 'resource_link';
+      uri: string;
+      name: string;
+      mimeType: string;
+      size?: number;
+      description?: string;
+    };
 
 /** ツール応答の最小形 (各ツールの戻り値はこれを満たす)。 */
 export type GuardedToolResult = {
@@ -56,17 +69,18 @@ export type ToolDenial = {
 /** capability を利用者向けの言葉にする (最小ロールも添える)。 */
 const CAPABILITY_LABEL: Readonly<Record<WorkspaceCapability, string>> = {
   public: '認証不要',
+  authenticated: 'Re:port Flow アカウントでのログイン (ロールは問わない)',
   'workspace.read': 'ワークスペースの参照権限 (閲覧者 (READ) 以上)',
   'workspace.generate': 'PDF の出力権限 (閲覧者 (READ) 以上)',
   'workspace.write': 'テンプレートの作成権限 (編集者 (WRITE) 以上)',
   'workspace.design_edit.read':
-    'ChatGPT からのデザイン編集 (有料プラン・閲覧者 (READ) 以上)',
+    'ChatGPT からのデザイン編集 (閲覧者 (READ) 以上)',
   'workspace.design_edit.write':
-    'ChatGPT からのデザイン編集の書き込み (適用・白紙の作成。有料プラン・編集者 (WRITE) 以上)',
+    'ChatGPT からのデザイン編集の書き込み (適用・白紙の作成・画像の登録。編集者 (WRITE) 以上)',
 };
 
 /**
- * 拒否の原因がプランか（PRJ-3-2704）。有料プランで解放される capability で、
+ * 拒否の原因がプランか（PRJ-3-2704）。プランの条件で解放される capability で、
  * ロールは前提の capability を持っている（= ロールではなくプランが足りない）とき。
  *
  * **今の構成では、ChatGPT の経路（HTTP の widget 公開時）でこの文言は利用者に届かない。**
@@ -79,21 +93,25 @@ const CAPABILITY_LABEL: Readonly<Record<WorkspaceCapability, string>> = {
  */
 export const isPlanDenial = (denial: ToolDenial): boolean =>
   denial.resolution.status === 'resolved' &&
-  isPaidPlanCapability(denial.requiredCapability) &&
-  denial.resolution.paidPlan !== true &&
+  isPlanGatedCapability(denial.requiredCapability) &&
+  denial.resolution.designEditPlan !== true &&
   capabilitiesForRole(denial.resolution.role).has(
     roleCapabilityFor(denial.requiredCapability),
   );
 
 /**
- * 有料プランが要るときの文言（reposts-api の DESIGN_AGENT_OPS_PLAN_REQUIRED と同じ趣旨）。
+ * プランの条件を満たさないときの文言（reposts-api の DESIGN_AGENT_OPS_PLAN_REQUIRED と同じ趣旨）。
+ *
+ * PRJ-3-3298 で FREE にも開放したので、ここに来るのはプラン行が無い・未知のプランのときだけ。
+ * どちらも取得に失敗したのではなく「無い・知らない」と分かった結果なので、一時的な失敗に
+ * 読める言い方（「確認できない」など）はしない。再試行しても変わらない。
  *
  * ChatGPT 経路専用のツールにだけ出るので、「今のプランでは使えない」事実と代わりの手段
  * だけを書き、プラン変更は促さない（PRJ-3-2957。OpenAI Plugin guidelines 5.1
  * 「must not ... promote upgrades」。許されるのは今のプランで使えないことの説明）。
  */
 export const PLAN_REQUIRED_MESSAGE =
-  'ChatGPT からのデザイン編集は、今のワークスペースのプランでは利用できません（有料プランで利用できる機能です）。Re:port Flow のエディタでは編集できます。';
+  'このワークスペースでは ChatGPT からのデザイン編集を利用できません。Re:port Flow のエディタでは編集できます。';
 
 /**
  * ロールの表示名 (情報設計 用語統一 2026-09: 管理者 / 編集者 / 閲覧者)。
@@ -127,13 +145,17 @@ export const denialMessage = (
       : 'authenticate ツールを呼び出してください';
 
   if (isPlanDenial(denial)) {
-    return `ツール "${denial.toolName}" は現在のプランでは実行できません。${PLAN_REQUIRED_MESSAGE}`;
+    return `ツール "${denial.toolName}" は実行できません。${PLAN_REQUIRED_MESSAGE}`;
   }
   switch (denial.resolution.status) {
     case 'resolved':
       return `ツール "${denial.toolName}" は現在のワークスペース権限では実行できません。${need}／現在のロール: ${roleLabel(denial.resolution.role)}。ワークスペース管理者に権限の変更を依頼してください。`;
     case 'unauthenticated':
-      return `ツール "${denial.toolName}" の実行には認証が必要です。${reauth}。`;
+      return `ツール "${denial.toolName}" の実行には認証が必要です。${reauth}。${
+        denial.requiredCapability === 'authenticated'
+          ? 'アカウントが無い場合は、ログイン画面から登録できます。'
+          : ''
+      }`;
     case 'forbidden':
       return `ツール "${denial.toolName}" を実行する権限を確認できませんでした。認可したワークスペースのメンバーであること、承認済みであることを確認してください。${need}。`;
     case 'unavailable':

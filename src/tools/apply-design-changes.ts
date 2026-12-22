@@ -4,16 +4,22 @@ import {
   type DesignOpsApplyResponse,
   type DesignOpsBatch,
   type DesignOpsFailure,
+  type DesignOpsPageSizeMm,
 } from '../design-ops-client.js';
 import {
-  designBatchInputSchema,
+  applyBatchInputSchema,
   describeApplyError,
   designIdInputSchema,
   errorResult,
+  isRequestedPageSize,
+  pageSizeInputSchema,
   resolveWorkspaceId,
   type DesignEditorToolResult,
 } from './design-editor-common.js';
-import { verifyProposal } from './design-proposal-token.js';
+import {
+  proposalBasePageSize,
+  verifyProposal,
+} from './design-proposal-token.js';
 
 /**
  * プレビューした変更案を反映する書き込みツール（PRJ-3-2679）。
@@ -23,11 +29,12 @@ import { verifyProposal } from './design-proposal-token.js';
  * ホストがこの指定を解釈しない場合でも、`expectedRevision` がプレビュー以降の編集と
  * 食い違えば API が拒否し、書き込み系ツールとしてホストの確認 UI の対象にもなる。
  *
- * - 結び付け: `proposalToken`（preview の署名）が designId・version・expectedRevision・batch と
- *   一致しなければ API を呼ばない。ホストが非表示指定を解釈しなくても、プレビューした
+ * - 結び付け: `proposalToken`（preview の署名）が designId・version・expectedRevision・batch・
+ *   用紙の大きさと一致しなければ API を呼ばない。ホストが非表示指定を解釈しなくても、プレビューした
  *   batch 以外は書かない（reportflow-mcp#208。`design-proposal-token.ts`）
  * - 冪等: `executionId` が同じで batch も同じ再送は、二重に適用されず前回の結果が返る
- * - 競合: `expectedRevision` が適用直前の state と違えば `revision_mismatch` で何も書かない
+ * - 競合: `expectedRevision` が適用直前の state と違えば `revision_mismatch` で何も書かない。
+ *   用紙の大きさがプレビューのときと違えば `page_size_mismatch` で何も書かない（PRJ-3-3379）
  */
 export const applyDesignChangesTool = {
   name: 'apply_design_changes',
@@ -56,7 +63,8 @@ export const applyDesignChangesInputSchema = {
     .describe(
       '冪等キー（UUID）。変更案ごとに新しく作り、同じ変更案の再送には同じ値を使う',
     ),
-  batch: designBatchInputSchema,
+  batch: applyBatchInputSchema,
+  pageSize: pageSizeInputSchema.optional(),
   proposalToken: z
     .string()
     .min(1)
@@ -70,6 +78,7 @@ export type ApplyDesignChangesInput = {
   expectedRevision: string;
   executionId: string;
   batch: DesignOpsBatch;
+  pageSize?: DesignOpsPageSizeMm;
   proposalToken: string;
 };
 
@@ -77,6 +86,8 @@ export type ApplyDesignChangesInput = {
 const conflictGuide: Readonly<Record<string, string>> = {
   revision_mismatch:
     'プレビューの後に、別の画面やユーザーがこのテンプレートを編集しました。open_design_editor で最新の状態を読み直し、変更案を作り直してください（相手の編集は保たれています）。',
+  page_size_mismatch:
+    'プレビューの後に、用紙の大きさが変更されました。open_design_editor で最新の状態を読み直し、変更案を作り直してください。',
   stale_version:
     'プレビューの後にテンプレートの新しい版が作られました。open_design_editor で最新版を開き直してください。',
   execution_id_reused:
@@ -85,6 +96,9 @@ const conflictGuide: Readonly<Record<string, string>> = {
     '保存が他の書き込みと競合しました。open_design_editor で読み直してからもう一度プレビューしてください。',
   run_reverted:
     'この変更は取り消し済みです。open_design_editor で読み直してください。',
+  // 登録した画像は、プレビューの後でも期限が過ぎると消える（PRJ-3-3371）
+  image_asset_expired:
+    'プレビューの後に、登録した画像の期限が切れました。register_design_image で同じ画像を登録し直し、返った imageKey で変更案を作り直してください。',
 };
 
 const failureResult = (
@@ -160,6 +174,7 @@ export const handleApplyDesignChanges = async (
       version: input.version,
       baseRevision: input.expectedRevision,
       batch: input.batch,
+      ...(input.pageSize ? { pageSize: input.pageSize } : {}),
     })
   ) {
     return {
@@ -174,13 +189,16 @@ export const handleApplyDesignChanges = async (
     };
   }
 
+  const expectedPageSize = proposalBasePageSize(input.proposalToken);
   let response: DesignOpsApplyResponse;
   try {
     response = await applyDesignOps(workspaceId, input.designId, {
       version: input.version,
       executionId: input.executionId,
       expectedRevision: input.expectedRevision,
-      batch: input.batch,
+      ...(input.batch.operations.length > 0 ? { batch: input.batch } : {}),
+      ...(input.pageSize ? { pageSize: input.pageSize } : {}),
+      ...(expectedPageSize ? { expectedPageSize } : {}),
     });
   } catch (err) {
     const { text, outcomeUnknown } = describeApplyError(err, input.executionId);
@@ -210,6 +228,13 @@ export const handleApplyDesignChanges = async (
       : unknownOutcomeResult(input);
   }
   if (typeof response.revision !== 'string') return unknownOutcomeResult(input);
+  // 用紙の大きさが変わったと確かめられないのに「反映しました」と出さない（PRJ-3-3379）
+  if (
+    input.pageSize &&
+    !isRequestedPageSize(response.pageSize, input.pageSize)
+  ) {
+    return unknownOutcomeResult(input);
+  }
 
   const structured = {
     view: 'applied',
@@ -219,6 +244,7 @@ export const handleApplyDesignChanges = async (
     touchedPageIds: Array.isArray(response.touchedPageIds)
       ? response.touchedPageIds
       : [],
+    ...(input.pageSize ? { pageSize: response.pageSize } : {}),
   };
   return {
     structuredContent: structured,

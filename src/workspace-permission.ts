@@ -39,19 +39,25 @@ export type WorkspaceRole = 'ADMIN' | 'WRITE' | 'READ' | 'UNREAD' | 'UNKNOWN';
  *
  * - `public`             : 認証不要。公開ギャラリー API と静的リソース、および
  *                          stdio の `authenticate`（これが隠れると認証できない）。
+ * - `authenticated`      : 上流がトークンを受理したアカウント。ワークスペースのロールは問わない
+ *                          （公開フォームの実行。PRJ-3-3505）。対象のワークスペースは公開 URL で
+ *                          決まり、実行者のワークスペースの権限とは関係が無い。
  * - `workspace.read`     : ワークスペース内デザインの参照と、**生成済みファイルの
  *                          取得**（ST-1 判断2: download_* は参照 capability）。
  * - `workspace.generate` : PDF の新規生成（ST-1 判断1 = 案A により READ にも許可）。
  * - `workspace.write`    : ワークスペースにデザインを作る操作（テンプレート複製）。
  * - `workspace.design_edit.read`  : ChatGPT 内のデザイン編集の参照（開く・プレビュー）。
  * - `workspace.design_edit.write` : ChatGPT 内のデザイン編集の書き込み（適用と、白紙の作成
- *                                   `create_blank_design`。PRJ-3-3145）。
- *   design_edit の 2 つは**有料プランのワークスペースだけ**に付く（PRJ-3-2704）。
- *   ロールで決まる `workspace.read` / `workspace.write` を持ち、かつ有料プランのとき
+ *                                   `create_blank_design`。PRJ-3-3145。画像の登録
+ *                                   `register_design_image`。PRJ-3-3371）。
+ *   design_edit の 2 つは**有効なプランのワークスペースだけ**に付く（PRJ-3-2704 で有料プラン
+ *   限定にし、PRJ-3-3298 で FREE にも開放した）。ロールで決まる `workspace.read` /
+ *   `workspace.write` を持ち、かつプラン行が読めて既知のプランのとき
  *   （{@link capabilitiesForRoleAndPlan}）。
  */
 export type WorkspaceCapability =
   | 'public'
+  | 'authenticated'
   | 'workspace.read'
   | 'workspace.generate'
   | 'workspace.write'
@@ -107,6 +113,7 @@ export const roleFromAuthTypeCode = (raw: unknown): WorkspaceRole => {
  * | capability          | ADMIN | WRITE | READ | UNREAD / 非所属 / 未認証 |
  * |---------------------|-------|-------|------|--------------------------|
  * | public              | ✅    | ✅    | ✅   | ✅                       |
+ * | authenticated       | ✅    | ✅    | ✅   | UNREAD だけ ✅           |
  * | workspace.read      | ✅    | ✅    | ✅   | ❌                       |
  * | workspace.generate  | ✅    | ✅    | ✅   | ❌                       |
  * | workspace.write     | ✅    | ✅    | ❌   | ❌                       |
@@ -120,10 +127,22 @@ export const roleFromAuthTypeCode = (raw: unknown): WorkspaceRole => {
 const ROLE_CAPABILITIES: Readonly<
   Record<WorkspaceRole, readonly WorkspaceCapability[]>
 > = {
-  ADMIN: ['public', 'workspace.read', 'workspace.generate', 'workspace.write'],
-  WRITE: ['public', 'workspace.read', 'workspace.generate', 'workspace.write'],
-  READ: ['public', 'workspace.read', 'workspace.generate'],
-  UNREAD: ['public'],
+  ADMIN: [
+    'public',
+    'authenticated',
+    'workspace.read',
+    'workspace.generate',
+    'workspace.write',
+  ],
+  WRITE: [
+    'public',
+    'authenticated',
+    'workspace.read',
+    'workspace.generate',
+    'workspace.write',
+  ],
+  READ: ['public', 'authenticated', 'workspace.read', 'workspace.generate'],
+  UNREAD: ['public', 'authenticated'],
   UNKNOWN: ['public'],
 };
 
@@ -135,49 +154,56 @@ const ROLE_CAPABILITIES: Readonly<
  * 型の外から来た値（実行時の契約違反）に対する最後の受け皿。
  */
 /**
- * 有料プランのコード値（reposts-api `WorkspacePlanType` の FREE '01' 以外:
- * STANDARD '02' / PREMIUM '03' / ENTERPRISE '04' / PERSONAL '05'）。
- * 未知の値・欠落は有料に数えない（fail-closed。reposts-api の
+ * ChatGPT 内のデザイン編集を使えるプランのコード値（reposts-api `WorkspacePlanType` の全値:
+ * FREE '01' / STANDARD '02' / PREMIUM '03' / ENTERPRISE '04' / PERSONAL '05'）。
+ * PRJ-3-2704 では FREE を除いていたが、PRJ-3-3298（2026-12-10）で FREE にも開放した。
+ * 未知の値・欠落（有効なプラン行が無い）は数えない（fail-closed。reposts-api の
  * `isDesignAgentOpsAllowedByPlan` と同じ判定）。
  */
-const PAID_PLAN_TYPES: ReadonlySet<string> = new Set(['02', '03', '04', '05']);
+const DESIGN_EDIT_PLAN_TYPES: ReadonlySet<string> = new Set([
+  '01',
+  '02',
+  '03',
+  '04',
+  '05',
+]);
 
-/** `GET /workspace/list` の `planType.planType` が有料プランか */
-export const isPaidPlanType = (planType: unknown): boolean =>
-  typeof planType === 'string' && PAID_PLAN_TYPES.has(planType);
+/** `GET /workspace/list` の `planType.planType` がデザイン編集を使えるプランか */
+export const isDesignEditPlanType = (planType: unknown): boolean =>
+  typeof planType === 'string' && DESIGN_EDIT_PLAN_TYPES.has(planType);
 
 /**
- * 有料プランのときだけ付く capability と、その前提になるロールの capability
- * （ロールが前提を持たなければ、有料プランでも付けない）。
+ * プランの条件を満たすときだけ付く capability と、その前提になるロールの capability
+ * （ロールが前提を持たなければ、プランの条件を満たしても付けない）。
  */
-const PAID_PLAN_CAPABILITIES: ReadonlyArray<
+const PLAN_GATED_CAPABILITIES: ReadonlyArray<
   [WorkspaceCapability, WorkspaceCapability]
 > = [
   ['workspace.design_edit.read', 'workspace.read'],
   ['workspace.design_edit.write', 'workspace.write'],
 ];
 
-/** 有料プランで解放される capability か（拒否の文言を出し分けるため） */
-export const isPaidPlanCapability = (
+/** プランの条件で解放される capability か（拒否の文言を出し分けるため） */
+export const isPlanGatedCapability = (
   capability: WorkspaceCapability,
-): boolean => PAID_PLAN_CAPABILITIES.some(([paid]) => paid === capability);
+): boolean => PLAN_GATED_CAPABILITIES.some(([paid]) => paid === capability);
 
-/** 有料プランの capability の前提になるロールの capability */
+/** プランの条件で解放される capability の前提になるロールの capability */
 export const roleCapabilityFor = (
   capability: WorkspaceCapability,
 ): WorkspaceCapability =>
-  PAID_PLAN_CAPABILITIES.find(([paid]) => paid === capability)?.[1] ??
+  PLAN_GATED_CAPABILITIES.find(([paid]) => paid === capability)?.[1] ??
   capability;
 
-/** ロールとプランが持つ capability 集合（PRJ-3-2704） */
+/** ロールとプランが持つ capability 集合（PRJ-3-2704 / PRJ-3-3298） */
 export const capabilitiesForRoleAndPlan = (
   role: WorkspaceRole,
-  paidPlan: boolean,
+  designEditPlan: boolean,
 ): ReadonlySet<WorkspaceCapability> => {
   const base = capabilitiesForRole(role);
-  if (!paidPlan) return base;
+  if (!designEditPlan) return base;
   const out = new Set<WorkspaceCapability>(base);
-  for (const [paid, needs] of PAID_PLAN_CAPABILITIES) {
+  for (const [paid, needs] of PLAN_GATED_CAPABILITIES) {
     if (base.has(needs)) out.add(paid);
   }
   return out;
@@ -211,6 +237,10 @@ export const TOOL_CAPABILITIES: Readonly<Record<string, WorkspaceCapability>> =
     // 公開ギャラリー API は認証不要（gallery-client.ts は Authorization を付けない）。
     search_gallery_templates: 'public',
     get_gallery_template: 'public',
+    // 公開フォームの実行（PRJ-3-3505）。API 側もログイン済みのアカウントと公開 URL の両方を検査する。
+    get_public_form: 'authenticated',
+    generate_pdf_from_public_form: 'authenticated',
+    list_public_form_pdfs: 'authenticated',
     // ワークスペース内デザインの参照。
     list_templates: 'workspace.read',
     get_design_parameters: 'workspace.read',
@@ -231,14 +261,23 @@ export const TOOL_CAPABILITIES: Readonly<Record<string, WorkspaceCapability>> =
     // ワークスペースへデザインを 1 件作る。
     copy_gallery_template: 'workspace.write',
     // ChatGPT 内のデザイン編集（PRJ-3-2679。HTTP の ChatGPT App 経路のときだけ登録する）。
-    // 有料プランだけ（PRJ-3-2704。API 側も agent-ops で同じプランを検査する）。
+    // 有効なプランのワークスペースだけ（FREE を含む。PRJ-3-3298。API 側も agent-ops で同じプランを検査する）。
     // 開く・変更案のプレビューは書き込まないので参照（API 側も READ 以上）。
     open_design_editor: 'workspace.design_edit.read',
-    // 白紙のテンプレートを 1 件作る（PRJ-3-3145。API 側も agent-ops の apply と同じ WRITE 以上・有料プラン）
+    // 白紙のテンプレートを 1 件作る（PRJ-3-3145。API 側も agent-ops の apply と同じ WRITE 以上・有効なプラン）
     create_blank_design: 'workspace.design_edit.write',
     preview_design_changes: 'workspace.design_edit.read',
     // 変更の反映（API 側も WRITE 以上を適用直前に再検査する）。
     apply_design_changes: 'workspace.design_edit.write',
+    // PDF ダウンロード形式の検証（PRJ-3-3210。staging の ChatGPT App 経路だけ）。
+    // 固定のダミー PDF を返すだけで生成しないが、接続済みの利用者だけに見せる
+    pdf_download_probe: 'workspace.read',
+    pdf_download_probe_report: 'workspace.read',
+    // 会話の画像をページ背景用に登録する（PRJ-3-3371。ChatGPT App 経路で、staging か明示的に有効に
+    // した環境だけ登録する）。API 側も apply と同じ WRITE 以上・有効なプラン
+    register_design_image: 'workspace.design_edit.write',
+    // 画像の受け渡しの検証（PRJ-3-3371。staging の ChatGPT App 経路だけ）。保存しない
+    image_handoff_probe: 'workspace.read',
   };
 
 /**
@@ -257,6 +296,10 @@ export const RESOURCE_CAPABILITIES: Readonly<
   'template-list-widget': 'public',
   // 静的 HTML。データはツール結果からだけ受け取る（PRJ-3-2679）
   'design-editor-widget': 'public',
+  // 静的 HTML（PRJ-3-3210。staging の検証用）
+  'pdf-download-probe-widget': 'public',
+  // 静的 HTML。PDF はツール結果の _meta からだけ受け取る（PRJ-3-3210）
+  'pdf-save-widget': 'public',
 };
 
 /** 表に無いツール名を登録した / 呼び出したことを示すプログラミングエラー。 */

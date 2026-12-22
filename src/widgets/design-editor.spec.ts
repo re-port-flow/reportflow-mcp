@@ -16,8 +16,10 @@ const scriptOf = (html: string): string => {
 };
 
 describe('design-editor widget', () => {
-  it('ui:// の URI で公開する', () => {
-    expect(DESIGN_EDITOR_WIDGET_URI).toBe('ui://widget/design-editor.html');
+  it('ui:// の URI で公開し、URI に中身のハッシュを入れる（ChatGPT のキャッシュを更新させる）', () => {
+    expect(DESIGN_EDITOR_WIDGET_URI).toMatch(
+      /^ui:\/\/widget\/design-editor-[0-9a-f]{12}\.html$/,
+    );
   });
 
   it('埋め込みスクリプトが JavaScript として構文解析できる', () => {
@@ -110,6 +112,8 @@ describe('design-editor widget', () => {
       // baseRevision（iframe を作り直したときに、別の編集の後の取り直しで「適用」を出さない）
       'recoveredProposal',
       'recoveredBaseRevision',
+      // 仕様変更 (PRJ-3-3379): 用紙の変更では revision が変わらないので、用紙の大きさも残す
+      'recoveredBasePageSize',
     ]);
     expect(call?.[1]).not.toMatch(/proposalToken|pngBase64|executionId/);
   });

@@ -1,6 +1,11 @@
 import { z } from 'zod';
 import { HttpError } from '../http';
-import type { DesignEditorToolResult } from './design-editor-common';
+import {
+  CLAUDE_EDITOR_RESULT_OPTIONS,
+  withViewMeta,
+  type DesignEditorToolResult,
+} from './design-editor-common';
+import { CLAUDE_RESULT_MAX_BYTES } from './preview-image';
 import {
   createBlankDesignInputSchema,
   describeCreateError,
@@ -83,6 +88,65 @@ describe('createBlankDesignInputSchema', () => {
   });
 });
 
+// PRJ-3-3452: Claude 向けの接続では結果を 14 万バイトに抑える。open_design_editor は画像の予算を
+// 余白（16,000 バイト）を残して決めるので、作成情報と前置きの文はその余白に収まる必要がある
+describe('handleCreateBlankDesign の結果の大きさ（Claude 向け。PRJ-3-3452）', () => {
+  it('開いた結果が画像の予算いっぱいでも、作成情報を足した最終の結果は 14 万バイト未満', async () => {
+    opsMock.createBlankDesign.mockResolvedValue({
+      designId: 'design-A',
+      version: 1,
+      replayed: false,
+    });
+    // 予算いっぱい: 画像以外（structuredContent ×2 と本文）＋画像 = 上限 − 余白
+    const structuredContent = {
+      view: 'editor',
+      designId: 'design-A',
+      revision: 'rev-1',
+    };
+    const base: DesignEditorToolResult = {
+      content: [{ type: 'text', text: 'テンプレートを編集画面で開きました。' }],
+      structuredContent,
+    };
+    const used = Buffer.byteLength(JSON.stringify(withViewMeta(base)));
+    const opened: DesignEditorToolResult = {
+      ...base,
+      _meta: {
+        'reportflow/preview': {
+          pages: [
+            {
+              page: 1,
+              pngBase64: 'A'.repeat(CLAUDE_RESULT_MAX_BYTES - 16_000 - used),
+              mimeType: 'image/jpeg',
+            },
+          ],
+        },
+      },
+    };
+    const open = jest.fn().mockResolvedValue(opened);
+
+    const result = withViewMeta(
+      await handleCreateBlankDesign(
+        { label: '請求書' },
+        {
+          open,
+          newRequestId: () => REQUEST_ID,
+          resultOptions: CLAUDE_EDITOR_RESULT_OPTIONS,
+        },
+      ),
+    );
+
+    expect(open).toHaveBeenCalledWith(
+      { designId: 'design-A' },
+      CLAUDE_EDITOR_RESULT_OPTIONS,
+    );
+    expect(result.structuredContent?.['created']).toBeDefined();
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(
+      CLAUDE_RESULT_MAX_BYTES,
+    );
+    expect(JSON.stringify(result).length).toBeLessThan(150_000);
+  });
+});
+
 describe('handleCreateBlankDesign（PRJ-3-3145）', () => {
   it('作成した designId で open_design_editor の処理を呼び、その結果に作成情報を足して返す', async () => {
     opsMock.createBlankDesign.mockResolvedValue({
@@ -105,7 +169,7 @@ describe('handleCreateBlankDesign（PRJ-3-3145）', () => {
       isHorizontal: true,
     });
     // 開く対象は作ったデザイン（ギャラリーや既存 ID を求めない）
-    expect(open).toHaveBeenCalledWith({ designId: 'design-A' });
+    expect(open).toHaveBeenCalledWith({ designId: 'design-A' }, undefined);
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({
       view: 'editor',
@@ -119,6 +183,52 @@ describe('handleCreateBlankDesign（PRJ-3-3145）', () => {
     });
     expect(textOf(result)).toContain('作成して保存しました');
     expect(textOf(result)).toContain('preview_design_changes');
+  });
+
+  // PRJ-3-3538: open_design_editor が content に載せたモデル向けの ID 要約を、作成の結果でも落とさない
+  // （structuredContent がモデルに渡らないクライアントでも、新しいページの ID で要素を足せるように）
+  it('開いた結果の ID 要約（2 つ目の text）をそのまま返し、新しいページ ID が読める', async () => {
+    opsMock.createBlankDesign.mockResolvedValue({
+      designId: 'design-A',
+      version: 1,
+      replayed: false,
+    });
+    const idSummary = JSON.stringify({
+      designId: 'design-A',
+      revision: 'rev-1',
+      pageCount: 1,
+      pages: [{ id: 'page-new-1', pageNumber: 1, objects: [] }],
+      parameters: [],
+    });
+    const opened: DesignEditorToolResult = {
+      ...openedResult('design-A'),
+      content: [
+        { type: 'text', text: 'デザイン design-A を開きました。' },
+        { type: 'text', text: idSummary },
+        { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' },
+      ],
+    };
+
+    const result = await handleCreateBlankDesign(
+      { label: '納品書' },
+      {
+        open: jest.fn().mockResolvedValue(opened),
+        newRequestId: () => REQUEST_ID,
+      },
+    );
+
+    expect(result.content.map((part) => part.type)).toEqual([
+      'text',
+      'text',
+      'image',
+    ]);
+    expect(result.content[0].text).toContain('作成して保存しました');
+    const summary = JSON.parse(
+      (result.content[1] as { text: string }).text,
+    ) as {
+      pages: { id: string }[];
+    };
+    expect(summary.pages[0]?.id).toBe('page-new-1');
   });
 
   it('省略した用紙・向きは API に送らない（既定は API 側の A4 縦）', async () => {
@@ -346,14 +456,18 @@ describe('markRejectedAsNotCreated', () => {
   it('呼び出しガードの拒否（structuredContent なしの isError）に createOutcome=not_created を付ける', async () => {
     const wrapped = markRejectedAsNotCreated(async () => ({
       content: [
-        { type: 'text' as const, text: 'エラー: 有料プランが必要です。' },
+        {
+          type: 'text' as const,
+          text: 'エラー: このワークスペースでは ChatGPT からのデザイン編集を利用できません。',
+        },
       ],
       isError: true,
     }));
     const result = await wrapped({});
     expect(result.structuredContent).toEqual({
       view: 'error',
-      message: '有料プランが必要です。',
+      message:
+        'このワークスペースでは ChatGPT からのデザイン編集を利用できません。',
       createOutcome: 'not_created',
     });
   });
@@ -362,7 +476,10 @@ describe('markRejectedAsNotCreated', () => {
     const wrapped = markRejectedAsNotCreated(
       async (_input: { requestId?: string }) => ({
         content: [
-          { type: 'text' as const, text: 'エラー: 有料プランが必要です。' },
+          {
+            type: 'text' as const,
+            text: 'エラー: このワークスペースでは ChatGPT からのデザイン編集を利用できません。',
+          },
         ],
         isError: true,
       }),
@@ -378,7 +495,9 @@ describe('markRejectedAsNotCreated', () => {
     const text = result.content
       .map((part) => (part.type === 'text' ? part.text : ''))
       .join('');
-    expect(text).toContain('有料プランが必要です。');
+    expect(text).toContain(
+      'このワークスペースでは ChatGPT からのデザイン編集を利用できません。',
+    );
     expect(text).toContain('この呼び出しではテンプレートは作成されていません');
     expect(text).toContain(`同じ requestId（${REQUEST_ID}）の以前の呼び出し`);
   });

@@ -49,7 +49,7 @@ const withoutUpgradeInErrors = (
 export const getGenerationStatusTool = {
   name: 'get_generation_status',
   description:
-    'generate_pdf_async / generate_pdfs_async で受け付けた PDF 出力リクエストの状態を取得します。requestId（16 文字の英数字。UUID ではない）を指定すると status（queued / processing / completed / failed）を返します。completed なら files[]（fileId・fileName・pageCount）、一部失敗なら failedFiles[]、failed なら error（code・message）を含みます（複数出力の全件失敗では failedFiles[] にファイルごとの理由も入ります）。生成中（queued / processing）の場合は retryAfterSeconds 秒おいてから再度呼び出してください。詳しい状態は完了・失敗から 24 時間保持され、それを過ぎると completed、または複数出力の全件失敗なら failed（FILE_GENERATION_FAILED）だけを返し、ファイルごとの理由は返りません（1 件出力の失敗は 24 時間を過ぎると 404 になります）。存在しない requestId と、生成後に削除された出力も 404 になります。',
+    'generate_pdf_async / generate_pdfs_async で受け付けた PDF 出力リクエストの状態を取得します。requestId（16 文字の英数字。UUID ではない）を指定すると status（queued / processing / completed / failed）を返します。completed なら files[]（fileId・fileName・pageCount）、一部失敗なら failedFiles[]、failed なら error（code・message）を含みます（複数出力の全件失敗では failedFiles[] にファイルごとの理由も入ります）。生成中（queued / processing）のときは、次に確認するまでの目安の秒数を retryAfterSeconds で返します。詳しい状態は完了・失敗から 24 時間保持され、それを過ぎると completed、または複数出力の全件失敗なら failed（FILE_GENERATION_FAILED）だけを返し、ファイルごとの理由は返りません（1 件出力の失敗は 24 時間を過ぎると 404 になります）。存在しない requestId と、生成後に削除された出力も 404 になります。',
 };
 
 export type GetGenerationStatusInput = {

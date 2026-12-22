@@ -272,6 +272,11 @@ async function request<T>(
   url: string,
   init: RequestInit & { timeoutMs?: number },
   readBody: (res: Response) => Promise<T>,
+  /**
+   * 条件付きの要求（`If-None-Match`）で 304 を成功として受ける（PRJ-3-3235）。渡さなければ
+   * 304 は従来どおり失敗（`!ok`）になる。304 は本文が無いので読まずに捨てる
+   */
+  onNotModified?: (res: Response) => T,
 ): Promise<T> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, signal, headers, ...rest } = init;
 
@@ -314,6 +319,11 @@ async function request<T>(
       // 応答が返っていないのでステータスは観測できていない。
       recordUpstreamFailure({ errorClass: errorClassOf(err) });
       throw err;
+    }
+    if (onNotModified && res.status === 304) {
+      // 304 はリダイレクトではない（Access の 302 より先に分ける）
+      await discardBody(res);
+      return onNotModified(res);
     }
     if (usingAccessAuth && res.status >= 300 && res.status < 400) {
       // `redirect: 'manual'` を指定したこの経路でしか 3xx の応答は返らない
@@ -371,6 +381,36 @@ export async function fetchJson<T>(
   return request(url, init, (res) => res.json() as Promise<T>);
 }
 
+/** {@link fetchJsonConditional} の結果。304 なら本文は無い */
+export type ConditionalJsonResult<T> =
+  | { notModified: false; data: T; etag: string | null }
+  | { notModified: true; etag: string | null };
+
+/**
+ * `If-None-Match` を付けて JSON を読む（PRJ-3-3235）。`etag` を渡したときだけヘッダーを付け、
+ * 304 なら本文を読まずに `notModified: true` を返す（手元の本文を使い続けてよい）。
+ * 200 なら本文と応答の `ETag` を返す。
+ */
+export async function fetchJsonConditional<T>(
+  url: string,
+  init: RequestInit & { timeoutMs?: number; headers?: Record<string, string> },
+  etag: string | null,
+): Promise<ConditionalJsonResult<T>> {
+  const headers = etag
+    ? { ...init.headers, 'If-None-Match': etag }
+    : init.headers;
+  return request<ConditionalJsonResult<T>>(
+    url,
+    { ...init, headers },
+    async (res) => ({
+      notModified: false,
+      data: (await res.json()) as T,
+      etag: res.headers?.get('ETag') ?? null,
+    }),
+    (res) => ({ notModified: true, etag: res.headers?.get('ETag') ?? etag }),
+  );
+}
+
 /**
  * fetchJson の拡張版。レスポンスヘッダーも返す。
  * 生成状態 API (`GET /v1/file/status/{requestId}`) が生成中に返す
@@ -411,6 +451,85 @@ export async function fetchBinaryWithHeaders(
     headers: res.headers,
   }));
 }
+
+/**
+ * 本文が `maxBytes` 以下のときだけ本文も返し、超えるときはヘッダーだけ返す（PRJ-3-3210）。
+ * HTTP モードの ChatGPT App 経路で、生成した PDF を同じ応答から受け取るために使う
+ * （大きい PDF をメモリに持ち続けない）。`Content-Length` が上限を超えていれば本文を
+ * 読まずに捨てる。無い・読めないときは上限 + 1 バイトまで読み、超えた時点で読むのをやめる。
+ * 上限を超えたこと・本文の読み取りに失敗したことはエラーにしない（呼び出し側は従来どおり
+ * ヘッダーだけを使う）。ヘッダーが届いた時点で生成は済んでおり、失敗として返すと
+ * モデルが生成をやり直してページを二重に消費しうるため（従来の fetchHeadersOnly と同じく、
+ * ヘッダーを受け取れたら成功）。
+ */
+export async function fetchBinaryWithHeadersUpTo(
+  url: string,
+  init: RequestInit & { timeoutMs?: number },
+  maxBytes: number,
+): Promise<BodyUpToResult> {
+  return request(url, init, async (res) => {
+    try {
+      return await readBodyUpTo(res, maxBytes);
+    } catch (err) {
+      // 読み取りの途中で切れた（接続断・時間切れ）。生成は済んでいるので呼び出しは失敗に
+      // しないが、上流の失敗としては記録する（request() の「応答は ok だが本文を読めなかった」）
+      recordUpstreamFailure({
+        status: res.status,
+        errorClass: errorClassOf(err),
+      });
+      await discardBody(res).catch(() => {});
+      return { headers: res.headers, omitted: 'unavailable' };
+    }
+  });
+}
+
+/**
+ * `omitted` は本文を返さなかった理由。`too_large` = 上限を超えた、`unavailable` = 読み取りに
+ * 失敗した。本文を返したときは無い。
+ */
+export type BodyUpToResult = {
+  data?: ArrayBuffer;
+  headers: Headers;
+  omitted?: 'too_large' | 'unavailable';
+};
+
+const readBodyUpTo = async (
+  res: Response,
+  maxBytes: number,
+): Promise<BodyUpToResult> => {
+  const declared = Number(res.headers.get('Content-Length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await discardBody(res);
+    return { headers: res.headers, omitted: 'too_large' };
+  }
+  if (!res.body) {
+    const data = await res.arrayBuffer();
+    return data.byteLength > maxBytes
+      ? { headers: res.headers, omitted: 'too_large' }
+      : { data, headers: res.headers };
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      // 生成はもう済んでいるので、残りは読まずに接続を手放す（失敗にしない）
+      await reader.cancel().catch(() => {});
+      return { headers: res.headers, omitted: 'too_large' };
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return { data: out.buffer, headers: res.headers };
+};
 
 /**
  * レスポンス本文を読まずにヘッダーだけ取得する。

@@ -22,16 +22,21 @@ export type TestClientHandle = {
  * 検証するには、**カタログの初期状態と call ガードの両方**へ同じ答えを渡す必要が
  * あるので、ここで 1 つにまとめる。
  *
- * `paidPlan` は既定で true（有料プラン。PRJ-3-2704 で有料プラン限定になった
+ * `designEditPlan` は既定で true（有効なプラン。PRJ-3-2704 でプラン条件が付いた
  * ChatGPT 内のデザイン編集のツールも含めて、従来どおり全ツールが見える状態）。
- * 無料プランの振る舞いを確かめるテストだけ false を渡す。
+ * 有効なプランが無い WS の振る舞いを確かめるテストだけ false を渡す。
  */
 export const fixedAuthorization = (
   role: WorkspaceRole,
-  paidPlan = true,
+  designEditPlan = true,
 ): WorkspaceAuthorization => ({
-  capabilities: capabilitiesForRoleAndPlan(role, paidPlan),
-  resolution: { status: 'resolved', role, workspaceId: 'ws-e2e', paidPlan },
+  capabilities: capabilitiesForRoleAndPlan(role, designEditPlan),
+  resolution: {
+    status: 'resolved',
+    role,
+    workspaceId: 'ws-e2e',
+    designEditPlan,
+  },
 });
 
 /**

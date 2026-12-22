@@ -2,6 +2,7 @@ import {
   buildUpstreamProperties,
   createInvocationUpstream,
   errorClassOf,
+  mergeInvocationUpstream,
   recordUpstreamFailure,
   recordUpstreamRequest,
   runWithInvocationUpstream,
@@ -144,5 +145,46 @@ describe('buildUpstreamProperties', () => {
       lastUpstreamErrorClass: 'TypeError',
     });
     expect('lastUpstreamStatus' in props).toBe(false);
+  });
+});
+
+describe('mergeInvocationUpstream', () => {
+  it('共有したスロットの観測を、いまのスコープへ足す（PRJ-3-3211）', async () => {
+    const shared = createInvocationUpstream();
+    await runWithInvocationUpstream(shared, async () => {
+      recordUpstreamRequest();
+      recordUpstreamFailure({ status: 500, errorClass: 'HttpError' });
+    });
+    const slot = createInvocationUpstream();
+    await runWithInvocationUpstream(slot, async () => {
+      recordUpstreamRequest();
+      mergeInvocationUpstream(shared);
+    });
+    expect(slot).toEqual({
+      requestCount: 2,
+      failureCount: 1,
+      last: { status: 500, errorClass: 'HttpError' },
+    });
+  });
+
+  it('失敗の無い観測は、いまの last を消さない', async () => {
+    const shared = createInvocationUpstream();
+    shared.requestCount = 1;
+    const slot = createInvocationUpstream();
+    await runWithInvocationUpstream(slot, async () => {
+      recordUpstreamFailure({ errorClass: 'TypeError' });
+      mergeInvocationUpstream(shared);
+    });
+    expect(slot).toEqual({
+      requestCount: 1,
+      failureCount: 1,
+      last: { errorClass: 'TypeError' },
+    });
+  });
+
+  it('スコープ外では何もしない', () => {
+    const shared = createInvocationUpstream();
+    shared.requestCount = 1;
+    expect(() => mergeInvocationUpstream(shared)).not.toThrow();
   });
 });

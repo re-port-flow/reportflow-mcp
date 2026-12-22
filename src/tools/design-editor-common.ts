@@ -2,10 +2,17 @@ import { z } from 'zod';
 import { AuthRequiredError, getAuthWorkspaceId } from '../auth.js';
 import { HttpError, WRITE_REJECTED_STATUSES } from '../http.js';
 import { PLAN_REQUIRED_MESSAGE, type ToolContentBlock } from '../tool-guard.js';
-import type { PreviewImagePage } from './preview-image.js';
+import {
+  CLAUDE_PREVIEW_COMPACT,
+  CLAUDE_RESULT_MAX_BYTES,
+  type PreviewCompactOptions,
+  type PreviewImagePage,
+} from './preview-image.js';
 import type {
   DesignOpsObject,
   DesignOpsPage,
+  DesignOpsPageSizeMm,
+  DesignOpsPageSizePt,
   DesignOpsParameter,
   DesignOpsPngPage,
   DesignOpsStateResponse,
@@ -119,15 +126,66 @@ const PARAMETER_OPERATIONS_GUIDE =
   'パラメータを作っただけでは帳票に出ない（text の text は固定文字）。値を出すには text の calculator を { "isVariable": true, "ast": { "type": "literalVariable", "variableId": "<パラメータの id か同じ batch の ref>" } } にする（add_object の props か update_object の patch。エディタでは「@パラメータ名」と表示される）。ラベル（固定文字）と値は別の text にする。' +
   '明細の表は table の tableName に array パラメータの id を入れ、columns の各列の calculator の variableId に子の id を入れる。新しく作った array の子には一時 ID が無いので、作った batch を適用した後に open_design_editor を開き直して子の id を読み、次の batch で表に紐付ける。' +
   'パラメータを指す欄（calculator の variableId・checkbox の checkedParamId・qr の qrText・barcode の code・image の srcParamKey（url 型））に入れるのはパラメータの id か同じ batch の ref。値や key は入れない（table の tableName・グラフの chartName だけは key でもよい）。' +
-  '今どのオブジェクトがどのパラメータを参照しているかは open_design_editor の objects[].parameterIds で分かる（parameterIdsTruncated が付いたオブジェクトは全部ではない。omittedObjects・omittedPages で要約から省いたオブジェクト・ページの参照は出ないので、parameterIds に無くても参照されていることがある。delete_parameter が reference_in_use で拒否されたら、まだどこかが参照している）。どこからも参照されていないパラメータも作れる（エラーにはならない）。';
+  '今どのオブジェクトがどのパラメータを参照しているかは open_design_editor の objects[].parameterIds で分かる（parameterIdsTruncated が付いたオブジェクトは全部ではない。omittedObjects・omittedPages で要約から省いたオブジェクト・ページの参照は出ないので、parameterIds に無くても参照されていることがある。省いた分は open_design_editor を pages・objectOffset（childrenOmitted が付いたオブジェクトの子孫は parentObjectId）で呼び直すと取れる。delete_parameter が reference_in_use で拒否されたら、まだどこかが参照している）。どこからも参照されていないパラメータも作れる（エラーにはならない）。';
+
+/** 用紙の値（pt）が、幅・高さとも正の有限な数か（API の値を信用しない） */
+export const asPageSizePt = (
+  value: unknown,
+): DesignOpsPageSizePt | undefined => {
+  if (value === null || typeof value !== 'object') return undefined;
+  const { widthPt, heightPt } = value as Record<string, unknown>;
+  const valid = (n: unknown): n is number =>
+    typeof n === 'number' && Number.isFinite(n) && n > 0;
+  return valid(widthPt) && valid(heightPt) ? { widthPt, heightPt } : undefined;
+};
+
+/**
+ * API が返した用紙の大きさ（pt）が、頼んだ大きさ（mm）か。API は pt の整数に丸めるので
+ * 1pt 未満の差は同じとみなす。`pageSize` を知らない古い API は値を返さず、黙って無視する
+ * （reposts-api の ValidationPipe は未知の項目を捨てる）ので、ここで見分ける
+ */
+export const isRequestedPageSize = (
+  actual: unknown,
+  requested: DesignOpsPageSizeMm,
+): boolean => {
+  const size = asPageSizePt(actual);
+  if (!size) return false;
+  const near = (pt: number, mm: number) => Math.abs(pt - (mm * 72) / 25.4) < 1;
+  return (
+    near(size.widthPt, requested.widthMm) &&
+    near(size.heightPt, requested.heightMm)
+  );
+};
+
+/** 用紙の大きさの変更案（PRJ-3-3379）。範囲の検証は API（core）が行う */
+export const pageSizeInputSchema = z
+  .object({
+    widthMm: z.number().positive(),
+    heightMm: z.number().positive(),
+  })
+  .describe(
+    '用紙の大きさを変えるときだけ渡す（mm。例: A4 横は { "widthMm": 297, "heightMm": 210 }、A4 縦は { "widthMm": 210, "heightMm": 297 }）。縦横の向きも幅と高さで表す。テンプレート全体（全ページ）に効き、ページごとには変えられない。背景画像は新しい用紙に合わせて表示されるが、文字・図形・表の位置と大きさは変わらないので、はみ出しや余白はプレビューの見た目で確かめ（画像が添付されない接続では、ユーザーに画面で見てもらう）、直すなら同じ変更案の batch に update_object を入れる。',
+  );
+
+const batchOperationsSchema = z
+  .array(z.record(z.string(), z.unknown()))
+  .max(MAX_OPERATIONS_PER_BATCH);
+
+/**
+ * 適用に渡す batch。用紙の大きさだけの変更案は操作 0 件の batch で運ぶ。操作の書き方の
+ * 長い説明は付けない
+ * （apply_design_changes は画面の「適用」から呼ばれ、モデルは引数を組み立てない）
+ */
+export const applyBatchInputSchema = z
+  .object({ schemaVersion: z.literal(2), operations: batchOperationsSchema })
+  .describe(
+    'プレビューした変更案の batch（用紙の大きさだけの変更は操作 0 件）',
+  );
 
 export const designBatchInputSchema = z
   .object({
     schemaVersion: z.literal(2),
-    operations: z
-      .array(z.record(z.string(), z.unknown()))
-      .min(1)
-      .max(MAX_OPERATIONS_PER_BATCH),
+    operations: batchOperationsSchema.min(1),
   })
   .describe(
     'デザイン操作の batch。{ "schemaVersion": 2, "operations": [...] }。ID は open_design_editor の結果（pages[].objects[].id）を使う。' +
@@ -135,13 +193,14 @@ export const designBatchInputSchema = z
       '配置の変更も同じ update_object で、patch に位置・大きさ・揃えを入れる（例: { "x": 380, "y": 620, "width": 160, "align": "right" }）。' +
       '位置・大きさを変えられるプロパティ: x / y / width / height / rotation。text はさらに fontSize / align（left・center・right）/ verticalAlign（top・middle・bottom）/ fontWeight / lineHeight / padding。' +
       '座標の単位は pt（1/72 インチ）。用紙の大きさは open_design_editor の pageSize。現在の値は open_design_editor の pages[].objects[] の x / y / width / height。' +
-      'x / y の基準は objects[].coordinateSpace で分かる: page はページ左上から、parent は親グループの左上から、layout は親グループ（alignDirection: row / column）が並べ方で位置を決めるので x / y は使われない。shifted はページ左上からの値だが、縦並び（column）のグループがその中の通常グループを並べ方の位置へ動かした分だけずれて描かれる（描画位置を (P, Q) にするには x = P − (pageX − x)、y = Q − (pageY − y)。column では主に y がずれる。pageX が無いときはずれが分からないので、プレビュー画像で確かめる）。描画上のページ位置は objects[].pageX / pageY（layout の要素で、前にいる兄弟に大きさが描画時の計測で決まる文字・グループ・表がある、または親が揃え（alignmentEnabled）を使うと求められないので付かない。縦並び（column）のときはその子孫にも付かない。layout の要素どうしの x / y の差は描画に出ない（間隔は並べ方・gap・計測した大きさで決まる）。layout の要素の子孫（並べ方で置かれた通常グループの中の要素）は、縦並びのときそのグループが並べ方の位置へ動かされた分だけずれて描かれ（shifted）、横並び（row）のときはグループの枠だけが動いて中の要素は x / y の位置に描かれる。どちらでも、そのグループの中の要素どうしの x / y の差は描画でも保たれる。位置はプレビュー画像で確かめる）。' +
+      'x / y の基準は objects[].coordinateSpace で分かる: page はページ左上から、parent は親グループの左上から、layout は親グループ（alignDirection: row / column）が並べ方で位置を決めるので x / y は使われない。shifted はページ左上からの値だが、縦並び（column）のグループがその中の通常グループを並べ方の位置へ動かした分だけずれて描かれる（描画位置を (P, Q) にするには x = P − (pageX − x)、y = Q − (pageY − y)。column では主に y がずれる。pageX が無いときはずれが分からないので、プレビューの見た目で確かめる）。描画上のページ位置は objects[].pageX / pageY（layout の要素で、前にいる兄弟に大きさが描画時の計測で決まる文字・グループ・表がある、または親が揃え（alignmentEnabled）を使うと求められないので付かない。縦並び（column）のときはその子孫にも付かない。layout の要素どうしの x / y の差は描画に出ない（間隔は並べ方・gap・計測した大きさで決まる）。layout の要素の子孫（並べ方で置かれた通常グループの中の要素）は、縦並びのときそのグループが並べ方の位置へ動かされた分だけずれて描かれ（shifted）、横並び（row）のときはグループの枠だけが動いて中の要素は x / y の位置に描かれる。どちらでも、そのグループの中の要素どうしの x / y の差は描画でも保たれる。位置はプレビューの見た目で確かめる。画像が添付されない接続では、ユーザーに画面で見てもらう）。' +
       'coordinateSpace が無いとき（古い API）は次の規則で読む: ページ直下と、通常のグループの中のグループ以外の要素はページ左上から。通常のグループの中のグループは親グループの左上から。alignDirection のあるグループの子は並べ方で位置が決まり x / y は使われない。' +
       'coordinateSpace が layout の要素に x / y を指定すると position_controlled_by_layout で拒否される。動かすときは親グループの x / y・gap・groupPadding を変えるか、reorder_object で順番を変えるか、親グループの alignDirection を null にしてから x / y を指定する。' +
       'グループの x / y を変えると、中の要素も同じだけ動く（グループの中での位置関係は変わらない）。グループの alignDirection を null にすると、子は並んでいた位置にそのまま残り、以後は x / y で動かせる。付けたり row / column を切り替えたりすると、子の位置はグループの並べ方（groupPadding・gap・順番）で決まり直す（null にするときの注意: 描画は子を計測した大きさで並べるので、並び方向の大きさ（column なら height、row なら width）が計測で決まる子（文字・グループの幅と高さ、表の高さ）や大きさが保存されていない子があると、描画と同じ位置を求められず拒否される。揃え（alignmentEnabled: true）を使うグループは、揃えの枠の大きさが計測で決まるので、子によらず拒否される。その場合は alignDirection を付けたまま、グループの x / y・gap・groupPadding や reorder_object で調整する。move_object も、移す要素の移す前・移した後の位置が、その要素や祖先の並べ方で前にいる兄弟の計測した大きさで決まるとき、または揃えを使うグループの中にあるときは拒否される）。' +
       'グループの操作: 新しく作るのは group_objects（{ "kind": "group_objects", "pageId", "objectIds": [同じ親の 2 件以上], "props": { "label": "集計欄" } }。add_object では group を作れない）。解除は ungroup_object（{ "kind": "ungroup_object", "pageId", "objectId" }）。' +
       '既存の要素を別のグループへ移すのは move_object（{ "kind": "move_object", "pageId", "objectId", "groupId": "<移し先グループの ID。ページ直下へは null>" }。ページ直下・通常のグループへ移すときはページ上の位置を保つ。配置方向付きグループへ移すと末尾に並び、位置は並べ方で決まる。上の拒否の条件に当たると position_controlled_by_layout で拒否される。拒否されたときの置き直し方: 移すのがグループでない要素（文字・図形・画像など）で、移し先のグループの中を並べ方で置き直してよいなら、移し先に先に alignDirection（row / column）を付けてから移すと、位置は並べ方が決めるので移せる（移し元や移し先が揃えを使っていても移せる。移し先に今いる子も並べ直される。ページ直下は alignDirection を付けられないのでこの手は使えない。グループを移すときはこの手でも上の拒否の条件は変わらない）。同じ親の中の要素を横に並べたいだけ（例: 集計欄のラベルの横に金額を置く）なら、move_object を使わず、group_objects で並べたい要素をまとめ、できたグループに alignDirection: "row" を付ける）。枠と文字を一体で動かすときは、同じグループに入れてからグループの x / y を変える。' +
       PARAMETER_OPERATIONS_GUIDE +
+      'ページの背景画像は update_page の patch.image（画像キー。外すときは null）で、重ねて置く画像オブジェクト（add_object の image）とは別。用紙の大きさは操作ではなく preview_design_changes の pageSize で変える。' +
       'ほかに add_object / delete_object / reorder_object / add_page / update_page などがある',
   );
 
@@ -301,6 +360,8 @@ export const previewImageNote = (
   // 画面（ウィジェット）に表示したページ数。結果の大きさの上限で全ページは載らないことがある
   // （PRJ-3-3211）。省略時は全ページを表示したとみなす
   shownPages: number = pages.length,
+  // モデルに画像をわざと付けない（Claude 向け。PRJ-3-3452）。大きさが理由ではないことを伝える
+  modelImagesOff = false,
 ): string => {
   if (pages.length === 0) {
     return 'プレビュー画像は取得できませんでした。見た目は確認できていないことを、ユーザーに伝えてください。';
@@ -313,7 +374,9 @@ export const previewImageNote = (
     if (shownPages === 0) {
       return `プレビュー画像（${pages.length} ページ）は大きすぎるため、画面にも表示できず添付もしていません。見た目は確認できていないことを、ユーザーに伝えてください（ReportFlow で開くと確認できます）。`;
     }
-    return `プレビュー画像（${pages.length} ページ）は画面に表示していますが、大きすぎるため画像を添付していません。見た目は確認できていないことを、ユーザーに伝えてください。${notShown}`;
+    return modelImagesOff
+      ? `プレビュー画像（${pages.length} ページ）は画面に表示しています。この接続では結果を小さく保つため、画像はモデルには渡していません。見た目はユーザーに画面で確かめてもらってください。${notShown}`
+      : `プレビュー画像（${pages.length} ページ）は画面に表示していますが、大きすぎるため画像を添付していません。見た目は確認できていないことを、ユーザーに伝えてください。${notShown}`;
   }
   const omitted =
     images.omitted > 0
@@ -404,6 +467,10 @@ const countWithDescendants = (object: DesignOpsObject, depth = 1): number =>
 type ObjectBudget = {
   left: number;
   omitted: number;
+  /** 予算切れで省いた件数（深さの上限で省いた分は含めない。取り直すかの判定に使う） */
+  exhausted: number;
+  /** 取り直しのために捨てたオブジェクトに使った予算。全体の予算（total）から引かない */
+  refund: number;
   /** ページ位置を引くための、このページの ID と位置の索引 */
   pageId: string;
   positions: PositionIndex;
@@ -426,6 +493,11 @@ type ObjectSummary = {
   /** parameterIds が全部ではない（件数・深さの上限で切った） */
   parameterIdsTruncated?: true;
   children?: ObjectSummary[];
+  /**
+   * 子孫の一部（深さ・件数の上限で）をこの要約に入れなかった（PRJ-3-3211）。
+   * open_design_editor を parentObjectId にこのオブジェクトの id を渡して呼び直すと、子孫を取れる
+   */
+  childrenOmitted?: true;
 } & LayoutSummary &
   PositionSummary;
 
@@ -575,7 +647,9 @@ const summarizeObjects = (
   const out: ObjectSummary[] = [];
   for (const object of list) {
     if (budget.left <= 0) {
-      budget.omitted += countWithDescendants(object);
+      const count = countWithDescendants(object);
+      budget.omitted += count;
+      budget.exhausted += count;
       continue;
     }
     budget.left -= 1;
@@ -599,6 +673,10 @@ const summarizeObject = (
       0,
     );
   }
+  const childSummaries =
+    children.length > 0 && depth < MAX_OBJECT_DEPTH
+      ? summarizeObjects(children, budget, depth + 1)
+      : undefined;
   return {
     id: typeof object.id === 'string' ? clipId(object.id) : '',
     objectType:
@@ -615,33 +693,143 @@ const summarizeObject = (
     ...(typeof object.id === 'string'
       ? (budget.positions.get(positionKey(budget.pageId, object.id)) ?? {})
       : {}),
-    ...(children.length > 0 && depth < MAX_OBJECT_DEPTH
-      ? { children: summarizeObjects(children, budget, depth + 1) }
+    ...(childSummaries !== undefined ? { children: childSummaries } : {}),
+    ...(children.length > 0 &&
+    (childSummaries === undefined || childSummaries.length < children.length)
+      ? { childrenOmitted: true as const }
       : {}),
+  };
+};
+
+/**
+ * ページの中から id でオブジェクトを探す（入れ子も辿る）。深さの上限は置かない: 要約は
+ * parentObjectId で開くたびに深さを 1 から数え直すので、どの深さの childrenOmitted も開けるようにする。
+ * 再帰で溢れないよう、明示的なスタックで辿る
+ */
+export const findObjectInPage = (
+  page: DesignOpsPage,
+  objectId: string,
+): DesignOpsObject | undefined => {
+  const stack: unknown[] = Array.isArray(page.objectSchemes)
+    ? [...page.objectSchemes].reverse()
+    : [];
+  while (stack.length > 0) {
+    const object = stack.pop();
+    if (!isObjectLike(object)) continue;
+    if (object.id === objectId) return object;
+    if (Array.isArray(object.objectSchemes))
+      for (let i = object.objectSchemes.length - 1; i >= 0; i -= 1)
+        stack.push(object.objectSchemes[i]);
+  }
+  return undefined;
+};
+
+/**
+ * open_design_editor が要約する対象（ページ直下、または parentObjectId の子）のオブジェクト数。
+ * parentObjectId が見つからなければ undefined（PRJ-3-3211。objectOffset が件数を超えたら空の成功にせず断るため）
+ */
+export const countObjectsAt = (
+  page: DesignOpsPage,
+  parentObjectId: string | undefined,
+): number | undefined => {
+  if (parentObjectId === undefined)
+    return Array.isArray(page.objectSchemes)
+      ? page.objectSchemes.filter(isObjectLike).length
+      : 0;
+  const parent = findObjectInPage(page, parentObjectId);
+  if (parent === undefined) return undefined;
+  return Array.isArray(parent.objectSchemes)
+    ? parent.objectSchemes.filter(isObjectLike).length
+    : 0;
+};
+
+/**
+ * ページ直下のオブジェクトを要約する。`objectOffset` 個目（0 始まり）から始め、予算が尽きたら
+ * 続きの位置を `nextObjectOffset` で返す（PRJ-3-3211）。以前は省いた件数しか返さず、モデルが
+ * 省かれたオブジェクトを取り出す手段が無かった（大きいテンプレートの全ページを直せなかった）。
+ */
+const summarizeTopLevel = (
+  objects: unknown,
+  budget: ObjectBudget,
+  objectOffset: number,
+): { objects: ObjectSummary[]; nextObjectOffset?: number } => {
+  const list = Array.isArray(objects) ? objects.filter(isObjectLike) : [];
+  const out: ObjectSummary[] = [];
+  let next: number | undefined;
+  for (let index = objectOffset; index < list.length; index += 1) {
+    const object = list[index];
+    if (budget.left <= 0) {
+      next ??= index;
+      budget.omitted += countWithDescendants(object);
+      continue;
+    }
+    const leftBefore = budget.left;
+    const omittedBefore = budget.omitted;
+    const exhaustedBefore = budget.exhausted;
+    budget.left -= 1;
+    const summary = summarizeObject(object, budget, 1);
+    // 子孫の途中で予算が尽きたら、次はこのオブジェクトから取り直す（次の呼び出しは予算が満額）。
+    // ただし最初の 1 件は取り直しても同じ所で尽きるので、そのまま進む（同じ位置を返し続けない）
+    // 深さの上限だけで省いた子孫は取り直しても同じなので、予算切れで省いたときだけ捨てる
+    if (budget.exhausted > exhaustedBefore && index > objectOffset) {
+      next ??= index;
+      // 要約の途中で捨てるので、使った予算を戻し（全体の予算にも計上しない）、
+      // このオブジェクトと子孫をまるごと省略に数え直す。後ろの兄弟は予算 0 として扱う
+      budget.left = 0;
+      budget.omitted = omittedBefore + countWithDescendants(object);
+      budget.exhausted = exhaustedBefore;
+      budget.refund += leftBefore;
+      continue;
+    }
+    out.push(summary);
+  }
+  return {
+    objects: out,
+    ...(next !== undefined ? { nextObjectOffset: next } : {}),
   };
 };
 
 const summarizePage = (
   page: DesignOpsPage,
+  pageNumber: number,
   total: { left: number },
   positions: PositionIndex,
   parameters: ParameterIndex,
+  objectOffset: number,
+  parentObjectId: string | undefined,
 ) => {
   const allowance = Math.min(MAX_OBJECTS_PER_PAGE, Math.max(total.left, 0));
   const budget: ObjectBudget = {
     left: allowance,
     omitted: 0,
+    exhausted: 0,
+    refund: 0,
     pageId: typeof page.id === 'string' ? page.id : '',
     positions,
     parameters,
   };
-  const objects = summarizeObjects(page.objectSchemes, budget, 1);
-  total.left -= allowance - budget.left;
+  // parentObjectId を指定したときは、そのオブジェクトの子をページ直下と同じように要約する
+  const parent =
+    parentObjectId !== undefined
+      ? findObjectInPage(page, parentObjectId)
+      : undefined;
+  const { objects, nextObjectOffset } = summarizeTopLevel(
+    parentObjectId !== undefined ? parent?.objectSchemes : page.objectSchemes,
+    budget,
+    objectOffset,
+  );
+  total.left -= allowance - budget.left - budget.refund;
   return {
     id: typeof page.id === 'string' ? page.id : '',
+    pageNumber,
     label: typeof page.label === 'string' ? clip(page.label) : '',
+    ...(parentObjectId !== undefined
+      ? { parentObjectId: clipId(parentObjectId) }
+      : {}),
+    ...(objectOffset > 0 ? { objectOffset } : {}),
     objects,
     ...(budget.omitted > 0 ? { omittedObjects: budget.omitted } : {}),
+    ...(nextObjectOffset !== undefined ? { nextObjectOffset } : {}),
   };
 };
 
@@ -906,25 +1094,71 @@ const summarizePageSize = (
  * 用紙の大きさ、パラメータの定義（子を含む）と各オブジェクトが参照しているパラメータを渡す。
  * 色などそのほかのスタイル・画像・パラメータの値は渡さない。
  */
-export const summarizeDesignState = (state: DesignOpsStateResponse) => {
+export type DesignSummaryScope = {
+  /** 要約するページの番号（1 始まり）。省略すると先頭から MAX_PAGES ページ */
+  pages?: readonly number[];
+  /** ページ直下のオブジェクトを何個目（0 始まり）から要約するか。pages を 1 つだけ指定したときに使う */
+  objectOffset?: number;
+  /** ページ直下の代わりに、このオブジェクトの子を要約する。pages を 1 つだけ指定したときに使う */
+  parentObjectId?: string;
+};
+
+export const summarizeDesignState = (
+  state: DesignOpsStateResponse,
+  scope: DesignSummaryScope = {},
+) => {
   const total = { left: MAX_TOTAL_OBJECTS };
   const positions = indexPositions(state.objectPositions);
-  const pages = (Array.isArray(state.pages) ? state.pages : []).filter(
-    isObjectLike,
-  ) as DesignOpsPage[];
+  // ページ番号は API が返した配列の位置（1 始まり）。形の崩れたページを除いてから数えると、
+  // 指定した番号と違うページを引くので、除くのは番号を決めた後にする
+  const pages: unknown[] = Array.isArray(state.pages) ? state.pages : [];
   const parameters = (
     Array.isArray(state.examples) ? state.examples : []
   ).filter(isParameterLike);
   // 参照の索引は要約の上限で省いたパラメータも含める（省いたパラメータへの参照も実在する参照）
   const parameterIndex = indexParameters(parameters);
   const childBudget = { left: MAX_PARAMETER_CHILDREN };
+  const selected = (
+    scope.pages !== undefined
+      ? scope.pages
+          .filter((n) => Number.isInteger(n) && n >= 1 && n <= pages.length)
+          .slice(0, MAX_PAGES)
+          .map((n) => ({ page: pages[n - 1], pageNumber: n }))
+      : pages
+          .slice(0, MAX_PAGES)
+          .map((page, index) => ({ page, pageNumber: index + 1 }))
+  ).filter((entry): entry is { page: DesignOpsPage; pageNumber: number } =>
+    isObjectLike(entry.page),
+  );
+  const objectOffset = Math.max(0, Math.trunc(scope.objectOffset ?? 0));
+  const readableCount = pages.filter(isObjectLike).length;
+  const allUnreadable = pages
+    .map((page, index) => (isObjectLike(page) ? 0 : index + 1))
+    .filter((n) => n > 0);
+  // 番号の一覧は MAX_PAGES 件までにし、切ったときは全体の数を unreadablePageCount で返す
+  const unreadablePages = allUnreadable.slice(0, MAX_PAGES);
   return {
     ...summarizePageSize(state.pageSize),
-    pages: pages
-      .slice(0, MAX_PAGES)
-      .map((page) => summarizePage(page, total, positions, parameterIndex)),
-    ...(pages.length > MAX_PAGES
-      ? { omittedPages: pages.length - MAX_PAGES }
+    pageCount: pages.length,
+    pages: selected.map(({ page, pageNumber }) =>
+      summarizePage(
+        page,
+        pageNumber,
+        total,
+        positions,
+        parameterIndex,
+        objectOffset,
+        scope.parentObjectId,
+      ),
+    ),
+    // 今回の要約に入れなかった、読めるページの数（pages で絞ったときは、指定しなかったページも数える）。
+    // 形の崩れたページ（null など）は pages で指定しても読めないので、ここに数えず unreadablePages に分ける
+    ...(readableCount > selected.length
+      ? { omittedPages: readableCount - selected.length }
+      : {}),
+    ...(unreadablePages.length > 0 ? { unreadablePages } : {}),
+    ...(allUnreadable.length > unreadablePages.length
+      ? { unreadablePageCount: allUnreadable.length }
       : {}),
     parameters: parameters
       .slice(0, MAX_PARAMETERS)
@@ -934,6 +1168,183 @@ export const summarizeDesignState = (state: DesignOpsStateResponse) => {
       : {}),
   };
 };
+
+/**
+ * 結果の組み立て方の指定（PRJ-3-3452）。省略時は ChatGPT に合わせた従来の組み立て方。
+ * - `resultMaxBytes`: 結果全体の上限（省略時は RESULT_MAX_BYTES）
+ * - `modelPreviewImages`: false ならプレビュー画像をモデル（content）に付けず、画面にだけ載せる
+ * - `previewCompact`: プレビュー画像の作り直し方（長辺・JPEG の品質）
+ */
+export type DesignEditorResultOptions = {
+  resultMaxBytes?: number;
+  modelPreviewImages?: boolean;
+  previewCompact?: PreviewCompactOptions;
+};
+
+/**
+ * Claude（claude.ai / Desktop）向けの組み立て方。Claude は結果がおよそ 15 万字を超えると UI
+ * （編集画面と「適用」ボタン）を描画しない。プレビュー画像は、結果全体が 14 万バイトに収まる分だけ、
+ * 小さく作り直して画面にだけ載せる（モデルにも付けると同じ画像が 2 回載り、A4 1 ページも収まらない）。
+ * テンプレートの要約そのものは削らないので、非常に大きいテンプレートでは上限を超えうる
+ */
+export const CLAUDE_EDITOR_RESULT_OPTIONS: DesignEditorResultOptions = {
+  resultMaxBytes: CLAUDE_RESULT_MAX_BYTES,
+  modelPreviewImages: false,
+  previewCompact: CLAUDE_PREVIEW_COMPACT,
+};
+
+/**
+ * モデル向けの ID 要約で、オブジェクトの文言・ラベルとパラメータのラベルを何文字まで載せるか
+ * （PRJ-3-3538）。見分けるための手がかりなので短くする（structuredContent は 200 字まで）
+ */
+export const MODEL_SUMMARY_TEXT_CHARS = 40;
+
+type DesignSummary = ReturnType<typeof summarizeDesignState>;
+
+type ModelObjectSummary = {
+  id: string;
+  objectType: string;
+  label?: string;
+  text?: string;
+  textTruncated?: true;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  coordinateSpace?: PositionSummary['coordinateSpace'];
+  parameterIds?: string[];
+  parameterIdsTruncated?: true;
+  children?: ModelObjectSummary[];
+  childrenOmitted?: true;
+};
+
+type ModelParameterSummary = {
+  id: string;
+  key: string;
+  type: string;
+  label?: string;
+  children?: ModelParameterSummary[];
+  omittedChildren?: number;
+};
+
+const shortText = (
+  value: string | undefined,
+): { text: string; truncated: boolean } | undefined => {
+  if (value === undefined) return undefined;
+  // 元の長さで判定する（summarizeObject が 200 字で切って付けた「…」も、元から末尾にある「…」も
+  // 1 文字として数える。末尾の「…」を除いてから数えると 41 字の値を切らずに返していた。PR #292 の指摘）
+  return value.length > MODEL_SUMMARY_TEXT_CHARS
+    ? { text: value.slice(0, MODEL_SUMMARY_TEXT_CHARS), truncated: true }
+    : { text: value, truncated: false };
+};
+
+const toModelObject = (object: ObjectSummary): ModelObjectSummary => {
+  const text = shortText(object.text);
+  // 文言の無いグループ・表は label（例: 集計欄）でしか見分けられないので載せる
+  const label = shortText(object.label);
+  return {
+    id: object.id,
+    objectType: object.objectType,
+    ...(label !== undefined ? { label: label.text } : {}),
+    ...(text !== undefined ? { text: text.text } : {}),
+    ...(text?.truncated === true || object.textTruncated === true
+      ? { textTruncated: true as const }
+      : {}),
+    ...(object.x !== undefined ? { x: object.x } : {}),
+    ...(object.y !== undefined ? { y: object.y } : {}),
+    ...(object.width !== undefined ? { width: object.width } : {}),
+    ...(object.height !== undefined ? { height: object.height } : {}),
+    ...(object.coordinateSpace !== undefined
+      ? { coordinateSpace: object.coordinateSpace }
+      : {}),
+    ...(object.parameterIds !== undefined
+      ? { parameterIds: object.parameterIds }
+      : {}),
+    ...(object.parameterIdsTruncated === true
+      ? { parameterIdsTruncated: true as const }
+      : {}),
+    ...(object.children !== undefined
+      ? { children: object.children.map(toModelObject) }
+      : {}),
+    ...(object.childrenOmitted === true
+      ? { childrenOmitted: true as const }
+      : {}),
+  };
+};
+
+const toModelParameter = (
+  parameter: ParameterSummary,
+): ModelParameterSummary => ({
+  id: parameter.id,
+  key: parameter.key,
+  type: parameter.type,
+  // 利用者が言う名前（例: 宛名）を ID に結び付けるため。値（サンプルデータ）ではなく定義
+  ...(parameter.label !== undefined
+    ? { label: shortText(parameter.label)?.text }
+    : {}),
+  ...(parameter.children !== undefined
+    ? { children: parameter.children.map(toModelParameter) }
+    : {}),
+  ...(parameter.omittedChildren !== undefined
+    ? { omittedChildren: parameter.omittedChildren }
+    : {}),
+});
+
+/**
+ * モデル向けの ID 要約（PRJ-3-3538）。open_design_editor / create_blank_design の content の
+ * text に、コンパクトな JSON 1 行で載せる。
+ *
+ * structuredContent はモデルに渡らないクライアントがある（2026-12-20、claude.ai から staging に
+ * 接続したとき、モデルからはページ・オブジェクト・パラメータの ID が 1 つも見えず、既存ページへの
+ * update_object・delete_page や表の列の配列の子への紐付けができなかった）。MCP 仕様
+ * （2025-06-18 Tools「Structured Content」）も、structuredContent を返すツールは後方互換のため
+ * 直列化した JSON を TextContent にも入れるべき（SHOULD）としている。
+ *
+ * 文脈を圧迫しないよう、操作を組むのに要る ID・種類・文言とラベルの先頭・位置と大きさ・x / y の基準・
+ * 参照しているパラメータ、パラメータの id / key / type / ラベル（子を含む）、revision だけを渡す。
+ * 件数の上限は summarizeDesignState と同じ（省いた分は omitted*・nextObjectOffset・childrenOmitted
+ * で分かる）。画像は含めない。揃え・文字の大きさ・pageX / pageY などの詳細は structuredContent だけ。
+ */
+export const modelIdSummary = (
+  summary: DesignSummary,
+  design: { designId: string; revision: string },
+): string =>
+  JSON.stringify({
+    designId: design.designId,
+    revision: design.revision,
+    ...(summary.pageSize !== undefined ? { pageSize: summary.pageSize } : {}),
+    pageCount: summary.pageCount,
+    pages: summary.pages.map((page) => ({
+      id: page.id,
+      pageNumber: page.pageNumber,
+      ...(page.parentObjectId !== undefined
+        ? { parentObjectId: page.parentObjectId }
+        : {}),
+      ...(page.objectOffset !== undefined
+        ? { objectOffset: page.objectOffset }
+        : {}),
+      objects: page.objects.map(toModelObject),
+      ...(page.omittedObjects !== undefined
+        ? { omittedObjects: page.omittedObjects }
+        : {}),
+      ...(page.nextObjectOffset !== undefined
+        ? { nextObjectOffset: page.nextObjectOffset }
+        : {}),
+    })),
+    ...(summary.omittedPages !== undefined
+      ? { omittedPages: summary.omittedPages }
+      : {}),
+    ...(summary.unreadablePages !== undefined
+      ? { unreadablePages: summary.unreadablePages }
+      : {}),
+    ...(summary.unreadablePageCount !== undefined
+      ? { unreadablePageCount: summary.unreadablePageCount }
+      : {}),
+    parameters: summary.parameters.map(toModelParameter),
+    ...(summary.omittedParameters !== undefined
+      ? { omittedParameters: summary.omittedParameters }
+      : {}),
+  });
 
 /** API の state 応答が契約どおりか（fetchJson は実行時検証をしない） */
 export const isDesignOpsState = (
@@ -964,6 +1375,19 @@ export const safePngPages = (pages: DesignOpsPngPage[]): DesignOpsPngPage[] =>
  */
 /** reposts-api の agent-ops がプラン不足で返す 403 の code（PRJ-3-2704） */
 export const DESIGN_AGENT_OPS_PLAN_REQUIRED = 'DESIGN_AGENT_OPS_PLAN_REQUIRED';
+
+/**
+ * reposts-api の agent-ops が、プランの月間保存回数の上限で返す 429 の code（PRJ-3-3455）。
+ * 本文の message は、上限・回数が戻る日・エディタで編集できること（ChatGPT 以外の経路では
+ * 料金ページも）を含み、AI がそのまま利用者に伝えられる文になっている
+ */
+export const DESIGN_AGENT_OPS_MONTHLY_LIMIT_REACHED =
+  'DESIGN_AGENT_OPS_MONTHLY_LIMIT_REACHED';
+
+const isMonthlyLimitReached = (err: unknown): err is HttpError =>
+  err instanceof HttpError &&
+  err.status === 429 &&
+  err.code === DESIGN_AGENT_OPS_MONTHLY_LIMIT_REACHED;
 
 const isPlanRequired = (err: unknown): boolean =>
   err instanceof HttpError &&
@@ -1011,6 +1435,13 @@ export const describeApplyError = (
   if (isPlanRequired(err)) {
     return {
       text: `${PLAN_REQUIRED_MESSAGE} 変更は反映されていません。`,
+      outcomeUnknown: false,
+    };
+  }
+  if (isMonthlyLimitReached(err)) {
+    // 再送しても今月は通らない（executionId の再送の案内は付けない）
+    return {
+      text: `${err.message} 同じ変更を今月もう一度送っても保存されません。この内容を利用者にそのまま伝えてください。`,
       outcomeUnknown: false,
     };
   }

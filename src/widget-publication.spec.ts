@@ -10,8 +10,11 @@ import type { WorkspaceAuthorization } from './workspace-role';
 import {
   CHATGPT_APP_OAUTH_CLIENT_ID,
   CHATGPT_CLIENT_PLATFORM,
+  decideClaudeEditorProfile,
   isChatgptAccessToken,
+  parseAllowList,
   oauthClientIdFromAccessToken,
+  oauthClientKind,
   widgetsEnabledForHttpRequest,
 } from './widget-publication';
 
@@ -22,6 +25,31 @@ const unsignedJwt = (payload: Record<string, unknown>): string => {
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
   return `${header}.${body}.x`;
 };
+
+describe('oauthClientKind (PRJ-3-3452)', () => {
+  it.each([
+    [{ client_id: CHATGPT_APP_OAUTH_CLIENT_ID }, 'chatgpt'],
+    [
+      { client_id: 'dcr-0123', client_platform: CHATGPT_CLIENT_PLATFORM },
+      'chatgpt',
+    ],
+    [
+      { client_id: 'https://claude.ai/oauth/mcp-oauth-client-metadata' },
+      'claude',
+    ],
+    [{ client_id: 'dcr-0123' }, 'dcr'],
+    [{ client_id: 'https://example.com/client.json' }, 'other'],
+    [{ workspace_id: 'ws-1' }, 'none'],
+  ])('%j は %s', (claims, kind) => {
+    expect(oauthClientKind(unsignedJwt(claims))).toBe(kind);
+  });
+
+  it('識別子そのものは返さない（種類だけ）', () => {
+    expect(oauthClientKind(unsignedJwt({ client_id: 'dcr-secret-id' }))).toBe(
+      'dcr',
+    );
+  });
+});
 
 describe('widgetsEnabledForHttpRequest', () => {
   const accepted = (
@@ -289,7 +317,7 @@ describe('HTTP widget catalog by OAuth client_id (PRJ-3-2947)', () => {
     expect(uris).toContain(TEMPLATE_LIST_WIDGET_URI);
   });
 
-  it('DCR 接続でも READ には適用を出さず、無料プランには編集ツールを出さない（権限は client_platform で変わらない）', async () => {
+  it('DCR 接続でも READ には適用を出さず、有効なプランが無い WS には編集ツールを出さない（権限は client_platform で変わらない）', async () => {
     const readNames = (
       await listTools(appFor(fixedAuthorization('READ')), {
         authorization: chatgptDcrBearer,
@@ -298,12 +326,12 @@ describe('HTTP widget catalog by OAuth client_id (PRJ-3-2947)', () => {
     expect(readNames).toContain('open_design_editor');
     expect(readNames).not.toContain('apply_design_changes');
 
-    const freeNames = (
+    const noPlanNames = (
       await listTools(appFor(fixedAuthorization('ADMIN', false)), {
         authorization: chatgptDcrBearer,
       })
     ).map((tool) => tool.name);
-    expect(freeNames).not.toContain('open_design_editor');
+    expect(noPlanNames).not.toContain('open_design_editor');
   });
 
   it('未認証・拒否されたトークンは client_platform: chatgpt があっても公開しない', async () => {
@@ -336,7 +364,7 @@ describe('HTTP widget catalog by OAuth client_id (PRJ-3-2947)', () => {
     expect(writeNames).toContain('copy_gallery_template');
   });
 
-  it('無料プランは chatgpt-app でも編集ツールを出さない', async () => {
+  it('有効なプランが無い WS は chatgpt-app でも編集ツールを出さない', async () => {
     const names = (
       await listTools(appFor(fixedAuthorization('ADMIN', false)), {
         authorization: chatgptBearer,
@@ -401,5 +429,350 @@ describe('HTTP widget catalog by OAuth client_id (PRJ-3-2947)', () => {
       authorization: bearer({ client_id: 'reportflow-mcp' }),
     });
     expect(second.map((tool) => tool.name)).not.toContain('open_design_editor');
+  });
+});
+
+// ─── Claude の検証プロファイル（PRJ-3-3452 / PRJ-3-3454） ─────────────────────
+const CLAUDE_CLIENT_ID = 'dcr-claude0123456789abcdef01234567';
+const CLAUDE_ENV = {
+  NODE_ENV: 'staging',
+  REPORTFLOW_CLAUDE_EDITOR: '1',
+  REPORTFLOW_CLAUDE_EDITOR_WORKSPACE_IDS: 'ws-other, ws-e2e',
+  REPORTFLOW_CLAUDE_EDITOR_CLIENT_IDS: CLAUDE_CLIENT_ID,
+};
+const claudeToken = (claims: Record<string, unknown> = {}) =>
+  unsignedJwt({
+    client_id: CLAUDE_CLIENT_ID,
+    workspace_id: 'ws-e2e',
+    ...claims,
+  });
+
+describe('decideClaudeEditorProfile', () => {
+  const decide = (
+    overrides: Partial<Parameters<typeof decideClaudeEditorProfile>[0]> = {},
+  ) =>
+    decideClaudeEditorProfile({
+      env: CLAUDE_ENV,
+      chatgptWidgetsEnabled: false,
+      upstreamAccepted: true,
+      workspaceId: 'ws-e2e',
+      accessToken: claudeToken(),
+      ...overrides,
+    });
+
+  it('staging・有効化・受理済み・許可 WS・許可クライアントがそろえば有効（適用は既定で診断）', () => {
+    expect(decide()).toEqual({
+      enabled: true,
+      profile: { apply: 'diagnostic' },
+      clientId: CLAUDE_CLIENT_ID,
+    });
+  });
+
+  it('REPORTFLOW_CLAUDE_EDITOR_APPLY=live を明示したときだけ適用を既存処理につなぐ', () => {
+    expect(
+      decide({
+        env: { ...CLAUDE_ENV, REPORTFLOW_CLAUDE_EDITOR_APPLY: 'live' },
+      }),
+    ).toMatchObject({ enabled: true, profile: { apply: 'live' } });
+    for (const value of ['LIVE', '1', 'true', ' live', '']) {
+      expect(
+        decide({
+          env: { ...CLAUDE_ENV, REPORTFLOW_CLAUDE_EDITOR_APPLY: value },
+        }),
+      ).toMatchObject({ enabled: true, profile: { apply: 'diagnostic' } });
+    }
+  });
+
+  it.each([
+    ['本番', { NODE_ENV: 'production' }, 'not_staging'],
+    ['NODE_ENV 未設定', { NODE_ENV: undefined }, 'not_staging'],
+    ['フラグ未設定', { REPORTFLOW_CLAUDE_EDITOR: undefined }, 'flag_off'],
+    ['フラグ 0', { REPORTFLOW_CLAUDE_EDITOR: '0' }, 'flag_off'],
+    ['フラグ true（1 以外）', { REPORTFLOW_CLAUDE_EDITOR: 'true' }, 'flag_off'],
+    [
+      'WS 許可リスト未設定',
+      { REPORTFLOW_CLAUDE_EDITOR_WORKSPACE_IDS: undefined },
+      'workspace_not_allowed',
+    ],
+    [
+      'WS 許可リストが空',
+      { REPORTFLOW_CLAUDE_EDITOR_WORKSPACE_IDS: ' , ' },
+      'workspace_not_allowed',
+    ],
+    [
+      'クライアント許可リスト未設定',
+      { REPORTFLOW_CLAUDE_EDITOR_CLIENT_IDS: undefined },
+      'client_not_allowed',
+    ],
+  ])('%s では無効', (_label, envOverride, reason) => {
+    expect(decide({ env: { ...CLAUDE_ENV, ...envOverride } })).toMatchObject({
+      enabled: false,
+      reason,
+    });
+  });
+
+  it('上流が受理していない・WS 未解決・Bearer 無しでは無効', () => {
+    expect(decide({ upstreamAccepted: false })).toEqual({
+      enabled: false,
+      reason: 'not_accepted',
+    });
+    expect(decide({ workspaceId: undefined })).toEqual({
+      enabled: false,
+      reason: 'not_accepted',
+    });
+    expect(decide({ accessToken: undefined })).toEqual({
+      enabled: false,
+      reason: 'not_accepted',
+    });
+  });
+
+  it('許可していない WS では無効で、クライアント ID も返さない', () => {
+    expect(decide({ workspaceId: 'ws-3' })).toEqual({
+      enabled: false,
+      reason: 'workspace_not_allowed',
+    });
+    // 部分一致・大文字違いは別値
+    expect(decide({ workspaceId: 'ws-e2' })).toMatchObject({ enabled: false });
+    expect(decide({ workspaceId: 'WS-E2E' })).toMatchObject({ enabled: false });
+  });
+
+  it('許可していないクライアントは無効。許可済み WS の接続でだけ照合用にクライアント ID を返す', () => {
+    expect(
+      decide({ accessToken: claudeToken({ client_id: 'claude-ai-mcp' }) }),
+    ).toEqual({
+      enabled: false,
+      reason: 'client_not_allowed',
+      clientId: 'claude-ai-mcp',
+    });
+    expect(
+      decide({ accessToken: claudeToken({ client_id: undefined }) }),
+    ).toEqual({ enabled: false, reason: 'client_not_allowed' });
+    expect(
+      decide({
+        accessToken: claudeToken({ client_id: CLAUDE_CLIENT_ID.toUpperCase() }),
+      }),
+    ).toMatchObject({ enabled: false, reason: 'client_not_allowed' });
+  });
+
+  it('ChatGPT 経路・ChatGPT 宛てトークンには混ぜない（許可リストに入っていても）', () => {
+    expect(decide({ chatgptWidgetsEnabled: true })).toEqual({
+      enabled: false,
+      reason: 'chatgpt_route',
+    });
+    const env = {
+      ...CLAUDE_ENV,
+      REPORTFLOW_CLAUDE_EDITOR_CLIENT_IDS: `${CHATGPT_APP_OAUTH_CLIENT_ID},${CLAUDE_CLIENT_ID}`,
+    };
+    expect(
+      decide({
+        env,
+        accessToken: claudeToken({ client_id: CHATGPT_APP_OAUTH_CLIENT_ID }),
+      }),
+    ).toEqual({ enabled: false, reason: 'chatgpt_route' });
+    expect(
+      decide({
+        accessToken: claudeToken({ client_platform: CHATGPT_CLIENT_PLATFORM }),
+      }),
+    ).toEqual({ enabled: false, reason: 'chatgpt_route' });
+  });
+
+  it('未検証の claim（client_platform=claude）では有効にならない', () => {
+    expect(
+      decide({
+        accessToken: claudeToken({
+          client_id: 'dcr-someone-else',
+          client_platform: 'claude',
+        }),
+      }),
+    ).toMatchObject({ enabled: false, reason: 'client_not_allowed' });
+  });
+
+  it('parseAllowList は前後の空白を除き、空の要素を捨てる', () => {
+    expect(parseAllowList(' a, b ,,c ')).toEqual(['a', 'b', 'c']);
+    expect(parseAllowList(undefined)).toEqual([]);
+    expect(parseAllowList('')).toEqual([]);
+  });
+});
+
+describe('HTTP の Claude 検証カタログ (PRJ-3-3452)', () => {
+  const realFetch = global.fetch;
+  const savedEnv = { ...process.env };
+  let logSpy: jest.SpyInstance;
+  beforeEach(() => {
+    Object.assign(process.env, CLAUDE_ENV);
+    logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    global.fetch = jest.fn().mockResolvedValue(
+      new Response(JSON.stringify({ designs: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    ) as unknown as typeof fetch;
+  });
+  afterEach(() => {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in savedEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, savedEnv);
+    logSpy.mockRestore();
+    global.fetch = realFetch;
+  });
+
+  const appFor = (authorization: WorkspaceAuthorization) =>
+    buildHttpApp({
+      resolveAuthorization: () => Promise.resolve(authorization),
+    });
+  const claudeBearer = `Bearer ${claudeToken()}`;
+  const profileLogs = () =>
+    logSpy.mock.calls
+      .map(([line]) => {
+        try {
+          return JSON.parse(String(line)) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      })
+      .filter((entry) => entry?.['event'] === 'claude_editor_profile');
+
+  it('許可した接続には標準 UI 参照の編集ツールと編集 widget を出す', async () => {
+    const app = appFor(fixedAuthorization('WRITE'));
+    const tools = await listTools(app, { authorization: claudeBearer });
+    const names = tools.map((tool) => tool.name);
+    expect(names).toEqual(
+      expect.arrayContaining([
+        'open_design_editor',
+        'preview_design_changes',
+        'apply_design_changes',
+      ]),
+    );
+    expect(names).not.toContain('create_blank_design');
+    const open = tools.find((tool) => tool.name === 'open_design_editor');
+    expect(open?._meta?.['ui']).toEqual({
+      resourceUri: DESIGN_EDITOR_WIDGET_URI,
+    });
+    expect(open?._meta?.['openai/outputTemplate']).toBeUndefined();
+    const uris = await listResourceUris(app, claudeBearer);
+    expect(uris).toContain(DESIGN_EDITOR_WIDGET_URI);
+    expect(uris).not.toContain(TEMPLATE_LIST_WIDGET_URI);
+    expect(profileLogs()).toContainEqual({
+      event: 'claude_editor_profile',
+      enabled: true,
+      apply: 'diagnostic',
+      clientId: CLAUDE_CLIENT_ID,
+    });
+  });
+
+  it.each([
+    ['機能が無効', { REPORTFLOW_CLAUDE_EDITOR: '0' }],
+    ['本番', { NODE_ENV: 'production' }],
+    ['許可外 WS', { REPORTFLOW_CLAUDE_EDITOR_WORKSPACE_IDS: 'ws-other' }],
+    ['許可外クライアント', { REPORTFLOW_CLAUDE_EDITOR_CLIENT_IDS: 'dcr-x' }],
+  ])('%s では従来のカタログのまま', async (_label, envOverride) => {
+    Object.assign(process.env, envOverride);
+    const app = appFor(fixedAuthorization('ADMIN'));
+    const tools = await listTools(app, { authorization: claudeBearer });
+    const names = tools.map((tool) => tool.name);
+    expect(names).not.toContain('open_design_editor');
+    expect(names).not.toContain('apply_design_changes');
+    expect(names).toContain('search');
+    const uris = await listResourceUris(app, claudeBearer);
+    expect(uris).not.toContain(DESIGN_EDITOR_WIDGET_URI);
+  });
+
+  it('未認証・上流が拒否したトークンには出さない（claim が許可リストと同じでも）', async () => {
+    const app = appFor(unauthenticatedAuthorization());
+    const names = (await listTools(app, { authorization: claudeBearer })).map(
+      (tool) => tool.name,
+    );
+    expect(names).not.toContain('open_design_editor');
+    const plain = (await listTools(app)).map((tool) => tool.name);
+    expect(plain).not.toContain('open_design_editor');
+  });
+
+  it('?widgets=1 は Claude のプロファイルの条件にならない（ChatGPT 経路のまま。ChatGPT 宛てでないトークンには標準のキーも付く）', async () => {
+    const app = appFor(fixedAuthorization('ADMIN'));
+    const tools = await listTools(app, {
+      query: '?widgets=1',
+      authorization: `Bearer ${claudeToken({ client_id: 'dcr-x' })}`,
+    });
+    const open = tools.find((tool) => tool.name === 'open_design_editor');
+    expect(open?._meta?.['openai/outputTemplate']).toBe(
+      DESIGN_EDITOR_WIDGET_URI,
+    );
+    // ChatGPT 経路のまま（白紙作成がある = Claude のプロファイルではない）
+    expect(tools.map((tool) => tool.name)).toContain('create_blank_design');
+    // `?widgets=1` の URL につながった Claude が編集画面を描画できるように、MCP Apps 標準の
+    // キーも付ける（2026-12-20 の実機で、Claude には画面も「適用」ボタンも出なかった。PRJ-3-3452）
+    for (const name of [
+      'open_design_editor',
+      'create_blank_design',
+      'preview_design_changes',
+    ]) {
+      const tool = tools.find((t) => t.name === name);
+      expect(tool?._meta?.['ui']).toEqual({
+        resourceUri: DESIGN_EDITOR_WIDGET_URI,
+      });
+      expect(tool?._meta?.['ui/resourceUri']).toBe(DESIGN_EDITOR_WIDGET_URI);
+    }
+    expect(profileLogs()).toEqual([]);
+  });
+
+  it('?widgets=1 でも ChatGPT 宛てのトークンなら従来の定義のまま（標準のキーも Claude 向けの説明も付けない）', async () => {
+    const app = appFor(fixedAuthorization('ADMIN'));
+    const tools = await listTools(app, {
+      query: '?widgets=1',
+      authorization: chatgptBearer,
+    });
+    for (const name of [
+      'open_design_editor',
+      'create_blank_design',
+      'preview_design_changes',
+    ]) {
+      const tool = tools.find((t) => t.name === name);
+      expect(tool?._meta?.['openai/outputTemplate']).toBe(
+        DESIGN_EDITOR_WIDGET_URI,
+      );
+      expect(tool?._meta?.['ui']).toBeUndefined();
+      expect(tool?._meta?.['ui/resourceUri']).toBeUndefined();
+    }
+    const open = tools.find((t) => t.name === 'open_design_editor') as
+      | { description?: string }
+      | undefined;
+    expect(open?.description).toContain('ChatGPT 内の');
+  });
+
+  it('機能を有効にした staging でも ChatGPT の接続は従来の定義のまま', async () => {
+    const app = appFor(fixedAuthorization('ADMIN'));
+    const tools = await listTools(app, { authorization: chatgptBearer });
+    const open = tools.find((tool) => tool.name === 'open_design_editor');
+    expect(open?._meta?.['openai/outputTemplate']).toBe(
+      DESIGN_EDITOR_WIDGET_URI,
+    );
+    expect(open?._meta?.['ui']).toBeUndefined();
+    expect(tools.map((tool) => tool.name)).toContain('create_blank_design');
+    expect(profileLogs()).toEqual([]);
+  });
+
+  it('許可外 WS のリクエストは判定ログを出さない（量を抑える。照合する値も無い）', async () => {
+    process.env.REPORTFLOW_CLAUDE_EDITOR_WORKSPACE_IDS = 'ws-other';
+    await listTools(appFor(fixedAuthorization('ADMIN')), {
+      authorization: claudeBearer,
+    });
+    expect(profileLogs()).toEqual([]);
+  });
+
+  it('許可外クライアントの判定は理由と照合用のクライアント ID だけをログに出す', async () => {
+    process.env.REPORTFLOW_CLAUDE_EDITOR_CLIENT_IDS = 'dcr-x';
+    await listTools(appFor(fixedAuthorization('ADMIN')), {
+      authorization: claudeBearer,
+    });
+    const logs = profileLogs();
+    expect(logs).toContainEqual({
+      event: 'claude_editor_profile',
+      enabled: false,
+      reason: 'client_not_allowed',
+      clientId: CLAUDE_CLIENT_ID,
+    });
+    expect(JSON.stringify(logs)).not.toContain('ws-e2e');
+    expect(JSON.stringify(logs)).not.toContain(claudeToken());
   });
 });

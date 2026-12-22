@@ -7,11 +7,14 @@ import {
   isSyncGenerationTimeout,
   SYNC_TIMEOUT_GUIDANCE,
 } from './sync-timeout.js';
+import { PARAMS_VALUE_NOTE } from './sample-policy.js';
 
 export const generatePdfsSyncTool = {
   name: 'generate_pdfs_sync',
   description:
-    '複数のパラメータセットでPDFを一括で同期出力し、ZIPファイルとして返します。出力完了後にZIPファイルのローカルパスを返します。outputDir を指定するとそのディレクトリに、未指定の場合はクライアントのワークスペース (Roots) または OS 一時ディレクトリに保存します。zipFileName で出力 ZIP のファイル名を指定可能 (デフォルト download.zip)。生成が 60 秒を超えると API がタイムアウト (504) し、ZIP を受け取れません (サーバー側では生成が続き、ページが消費されることがあります)。件数が多いなど 60 秒を超えうる生成は generate_pdfs_async を使うこと。\n\n【重要】呼び出し前に必ず get_design_parameters でテンプレートの必要パラメータ構造を確認し、ユーザーから必要な値を聞き出すこと。ユーザーが指定していないパラメータがある場合は、本ツールを呼ぶ前にユーザーに必ず確認すること。プレースホルダー値・架空の値を勝手に生成しないこと。パラメータが一切提供されていない場合も、まずユーザーに値を尋ねること。\n\n【passthrough のプライバシー注意】contents[].passthrough のトップレベルの文字列/数値の値は出力した PDF の XMP メタデータに埋め込まれ、PDF 受領者や OS のファイル検索 (Spotlight / Windows Search) から閲覧可能になるため、個人情報・機微情報を入れないこと。',
+    '複数のパラメータセットでPDFを一括で同期出力し、ZIPファイルとして返します。出力完了後にZIPファイルのローカルパスを返します。outputDir を指定するとそのディレクトリに、未指定の場合はクライアントのワークスペース (Roots) または OS 一時ディレクトリに保存します。zipFileName で出力 ZIP のファイル名を指定可能 (デフォルト download.zip)。生成が 60 秒を超えると API がタイムアウト (504) し、ZIP を受け取れません (サーバー側では生成が続き、ページが消費されることがあります)。件数が多いなど 60 秒を超えうる生成には generate_pdfs_async が向いています。\n\nparams のキーと型は get_design_parameters が返すパラメータ構造に対応します。' +
+    PARAMS_VALUE_NOTE +
+    '\n\n【passthrough のプライバシー注意】contents[].passthrough のトップレベルの文字列/数値の値は出力した PDF の XMP メタデータに埋め込まれ、PDF 受領者や OS のファイル検索 (Spotlight / Windows Search) から閲覧可能になるため、個人情報・機微情報の受け渡しには向きません。',
 };
 
 export type GeneratePdfsSyncInput = {

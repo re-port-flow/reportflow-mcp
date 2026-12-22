@@ -4,17 +4,31 @@ import {
   GalleryTemplateNotFoundError,
 } from '../gallery-client.js';
 import { HttpError } from '../http.js';
-import { COPY_PERMISSION_NOTE } from './copy-gallery-template.js';
+import {
+  COPY_PERMISSION_FACT,
+  COPY_PERMISSION_NOTE,
+} from './copy-gallery-template.js';
+import {
+  GALLERY_ACCESS_NOTE_HTTP,
+  GALLERY_ACCESS_NOTE_STDIO,
+} from './gallery-access-note.js';
+
+/** 説明本文。認証の要否の一文だけを接続の種類で差し替える (PRJ-3-3341)。 */
+const getGalleryDescription = (accessNote: string): string =>
+  `公開テンプレートギャラリーのテンプレート詳細を slug で取得します（${accessNote}）。` +
+  '説明全文・カテゴリ・タグ・サムネイルURL・テンプレート版・複製実績数・作成者名を返します。slug は search_gallery_templates の結果に含まれます。ギャラリーのテンプレートはワークスペースの外にあるため、この slug では PDF を出力できません。PDF の出力に使えるのは、copy_gallery_template でワークスペースへ複製したあとの designId です。' +
+  COPY_PERMISSION_FACT;
 
 /**
- * 公開テンプレートギャラリーの詳細取得ツール (認証不要)。
+ * 公開テンプレートギャラリーの詳細取得ツール (stdio は認証不要、HTTP は連携が要る)。
  * search_gallery_templates で得た slug の詳細 (全文説明・版・作成者名等) を返す。
  */
 export const getGalleryTemplateTool = {
   name: 'get_gallery_template',
-  description:
-    '公開テンプレートギャラリーのテンプレート詳細を slug で取得します（認証不要）。説明全文・カテゴリ・タグ・サムネイルURL・テンプレート版・複製実績数・作成者名を返します。slug は search_gallery_templates の結果から取得してください。重要: ギャラリーのテンプレートはまだワークスペースにありません。この slug では PDF を出力できないため、使う場合は copy_gallery_template で複製し、返された designId を get_design_parameters / generate_pdf_sync に渡してください。' +
-    COPY_PERMISSION_NOTE,
+  /** stdio 向け。 */
+  description: getGalleryDescription(GALLERY_ACCESS_NOTE_STDIO),
+  /** HTTP 向け (PRJ-3-3341)。 */
+  httpDescription: getGalleryDescription(GALLERY_ACCESS_NOTE_HTTP),
 };
 
 export const getGalleryTemplateInputSchema = {

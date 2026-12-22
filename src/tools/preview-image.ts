@@ -25,6 +25,25 @@ export const PREVIEW_MAX_EDGE_PX = 1200;
 /** JPEG の品質（0〜100） */
 export const PREVIEW_JPEG_QUALITY = 75;
 
+/** プレビュー画像の作り直し方（長辺の px と JPEG の品質） */
+export type PreviewCompactOptions = { maxEdgePx: number; quality: number };
+
+export const DEFAULT_PREVIEW_COMPACT: PreviewCompactOptions = {
+  maxEdgePx: PREVIEW_MAX_EDGE_PX,
+  quality: PREVIEW_JPEG_QUALITY,
+};
+
+/**
+ * Claude 向けの作り直し方（PRJ-3-3452）。Claude は結果が約 15 万字を超えると UI を描画しないので、
+ * A4 1 ページを画面向けの予算（約 10 万字）に収める。既定（1200px・75）では帳票 1 ページが
+ * base64 で約 24 万字になった（罫線と文字の多い A4 の合成画像。2026-12-20 に手元で測定）。
+ * 800px は A4 で約 70DPI 相当で、配置・揃え・重なりは見分けられる
+ */
+export const CLAUDE_PREVIEW_COMPACT: PreviewCompactOptions = {
+  maxEdgePx: 800,
+  quality: 60,
+};
+
 export type PreviewImageMimeType = 'image/png' | 'image/jpeg';
 
 /**
@@ -276,6 +295,7 @@ export const decodeScaledOnWhite = (
  */
 export const compactPreviewPage = (
   page: DesignOpsPngPage,
+  options: PreviewCompactOptions = DEFAULT_PREVIEW_COMPACT,
 ): PreviewImagePage | null => {
   const buf = Buffer.from(page.pngBase64, 'base64');
   const size = pngSizeOf(buf);
@@ -283,7 +303,7 @@ export const compactPreviewPage = (
     return null;
   const { width, height } = size;
   if (!(width > 0 && height > 0)) return null;
-  const scale = Math.min(1, PREVIEW_MAX_EDGE_PX / Math.max(width, height));
+  const scale = Math.min(1, options.maxEdgePx / Math.max(width, height));
   const targetWidth = Math.max(1, Math.round(width * scale));
   const targetHeight = Math.max(1, Math.round(height * scale));
   let data = decodeScaledOnWhite(buf, targetWidth, targetHeight);
@@ -302,7 +322,7 @@ export const compactPreviewPage = (
   }
   const encoded = jpeg.encode(
     { data, width: targetWidth, height: targetHeight },
-    PREVIEW_JPEG_QUALITY,
+    options.quality,
   );
   return {
     page: page.page,
@@ -339,6 +359,12 @@ const PREVIEW_WORKER_RESOURCE_LIMITS = {
   maxYoungGenerationSizeMb: 8,
 };
 
+/** ワーカーへ渡すもの（preview-image-worker.ts） */
+export type PreviewWorkerInput = {
+  pages: DesignOpsPngPage[];
+  options: PreviewCompactOptions;
+};
+
 const asPng = (pages: DesignOpsPngPage[]): PreviewImagePage[] =>
   pages.map((page) => ({ ...page, mimeType: 'image/png' as const }));
 
@@ -349,12 +375,13 @@ export const runPreviewWorker = (
   pages: DesignOpsPngPage[],
   workerPath: string = PREVIEW_WORKER_PATH,
   timeoutMs: number = PREVIEW_WORKER_TIMEOUT_MS,
+  options: PreviewCompactOptions = DEFAULT_PREVIEW_COMPACT,
 ): Promise<PreviewImagePage[] | null> =>
   new Promise((resolve) => {
     let worker: Worker;
     try {
       worker = new Worker(workerPath, {
-        workerData: pages,
+        workerData: { pages, options } satisfies PreviewWorkerInput,
         resourceLimits: PREVIEW_WORKER_RESOURCE_LIMITS,
       });
     } catch {
@@ -410,6 +437,7 @@ export const compactPreviewPages = async (
   pages: DesignOpsPngPage[],
   workerPath: string = PREVIEW_WORKER_PATH,
   timeoutMs: number = PREVIEW_WORKER_TIMEOUT_MS,
+  options: PreviewCompactOptions = DEFAULT_PREVIEW_COMPACT,
 ): Promise<PreviewImagePage[]> => {
   if (pages.length === 0) return [];
   if (existsSync(workerPath)) {
@@ -421,22 +449,26 @@ export const compactPreviewPages = async (
         console.error('[reportflow-mcp] preview worker: queue timeout');
         return Promise.resolve(null);
       }
-      return runPreviewWorker(pages, workerPath, remaining);
+      return runPreviewWorker(pages, workerPath, remaining, options);
     });
     return converted ?? asPng(pages);
   }
-  return compactPreviewPagesInline(pages);
+  return compactPreviewPagesInline(pages, options);
 };
 
 /** 呼び出し元のスレッドで変換する（ワーカーの中と、ワーカーのファイルが無いときに使う） */
 export const compactPreviewPagesInline = async (
   pages: DesignOpsPngPage[],
+  options: PreviewCompactOptions = DEFAULT_PREVIEW_COMPACT,
 ): Promise<PreviewImagePage[]> => {
   const out: PreviewImagePage[] = [];
   for (const page of pages) {
     await yieldToEventLoop();
     out.push(
-      compactPreviewPage(page) ?? { ...page, mimeType: 'image/png' as const },
+      compactPreviewPage(page, options) ?? {
+        ...page,
+        mimeType: 'image/png' as const,
+      },
     );
   }
   return out;
@@ -461,7 +493,42 @@ const RESULT_RESERVE_BYTES = 16_000;
  * 変更案の batch など）を JSON にしたバイト数を結果の上限から引き、残りを画像の予算にする。
  * 戻り値は画像 1 種類あたりの base64 の文字数（base64 は ASCII なので文字数 = バイト数）。
  */
-export const previewImageBudget = (...nonImageParts: unknown[]): number => {
+export const previewImageBudget = (...nonImageParts: unknown[]): number =>
+  previewImageBudgetWithin(RESULT_MAX_BYTES, ...nonImageParts);
+
+/**
+ * Claude（claude.ai / Desktop）が UI を描画する結果の大きさの上限に合わせた、結果全体の上限。
+ * Claude は結果がおよそ 15 万字を超えると UI（編集画面と「適用」ボタン）を描画しない
+ * （Claude の MCP Apps troubleshooting）。バイト数は文字数以上になる（日本語は 1 字 3 バイト）
+ * ので、バイトで 14 万に抑えれば文字数でも 15 万を下回る（PRJ-3-3452）。
+ */
+export const CLAUDE_RESULT_MAX_BYTES = 140_000;
+
+/**
+ * 画面（ウィジェット）向けとモデル向けの画像の予算。`modelImages: false` のときはモデルに画像を
+ * 付けず、2 つ分の予算を画面に回す（Claude 向け。PRJ-3-3452）。
+ */
+export const previewImageBudgets = (
+  options: { resultMaxBytes?: number; modelPreviewImages?: boolean },
+  ...nonImageParts: unknown[]
+): { widget: number; model: number } => {
+  const perSide = previewImageBudgetWithin(
+    options.resultMaxBytes ?? RESULT_MAX_BYTES,
+    ...nonImageParts,
+  );
+  return options.modelPreviewImages === false
+    ? {
+        widget: Math.min(WIDGET_PREVIEW_MAX_BASE64_CHARS, perSide * 2),
+        model: 0,
+      }
+    : { widget: perSide, model: perSide };
+};
+
+/** {@link previewImageBudget} の結果全体の上限を指定する版。 */
+export const previewImageBudgetWithin = (
+  resultMaxBytes: number,
+  ...nonImageParts: unknown[]
+): number => {
   const used = nonImageParts.reduce<number>(
     (n, part) => n + Buffer.byteLength(JSON.stringify(part) ?? ''),
     RESULT_RESERVE_BYTES,
@@ -470,7 +537,7 @@ export const previewImageBudget = (...nonImageParts: unknown[]): number => {
     0,
     Math.min(
       WIDGET_PREVIEW_MAX_BASE64_CHARS,
-      Math.floor((RESULT_MAX_BYTES - used) / 2),
+      Math.floor((resultMaxBytes - used) / 2),
     ),
   );
 };

@@ -13,7 +13,7 @@ An MCP (Model Context Protocol) server that turns your [Re:port Flow](https://re
 
 - Generate PDFs from natural-language requests like *"create an invoice for Acme Corp totalling $300"*
 - Expose your Re:port Flow designs and their parameter schemas directly to the AI as MCP **Resources**
-- Bulk-generate many PDFs and download them as a single ZIP
+- Bulk-generate many PDFs (as a single ZIP when running locally over stdio)
 - Save outputs to whichever workspace folder the user is currently in (Claude Desktop / Claude Code / Cursor / VS Code all supported)
 
 ## Agent Skill
@@ -47,10 +47,22 @@ widgets are also published when the API has accepted the bearer and the
 token was issued to ChatGPT: its `client_id` is `chatgpt-app`, or its
 `client_platform` claim is `chatgpt` (the API sets it only for clients whose
 registered redirect URIs are all ChatGPT connector callbacks, which covers
-the existing plugin's dynamically registered client). `?widgets=1` still
+the existing plugin's dynamically registered client, or whose `client_id` is
+ChatGPT's own Client ID Metadata Document URL, fixed or per-connection). `?widgets=1` still
 publishes them. Other clients, a missing `client_id`, and a bearer the API
 rejects do not. These claims only select the catalog: workspace role, plan, and the apply-time
 guards stay as they are. stdio does not publish these widgets.
+
+Listings in third-party AI service directories use
+`https://mcp.re-port-flow.com/mcp?directory=1`. With `?directory=1` the server
+sends instructions without the proactive first-PDF offer and without upgrade
+promotion, and removes upgrade suggestions from plan notices and failed-call
+text (the failure reason itself is kept). It changes nothing else: the tool
+list, authentication and workspace permissions stay as on the plain URL.
+`?directory=1` does not publish ChatGPT-only widgets by itself (a token issued
+to ChatGPT still gets them, as on the plain URL). Over remote HTTP, each general tool's
+description starts with a short English summary of what it does, whether it
+writes, and whether it uses output pages.
 
 ### Local server (Claude Desktop / Claude Code / Cursor) — stdio via npx
 
@@ -76,7 +88,7 @@ Same JSON in `.vscode/mcp.json`.
 ### Requirements
 
 - **Remote**: an MCP client that supports custom HTTP connectors (e.g. claude.ai). No local install.
-- **Local (stdio)**: Node.js 22.23.5 or later in the 22.x line (`engines: ^22.23.5`) and a browser available during the first login. Install a patched Node.js separately; `npx` downloads the MCP package. The minimum patch requirement includes the 2026-11-11 Node.js security fixes.
+- **Local (stdio)**: Node.js 22.24.0 or later in the 22.x line (`engines: ^22.24.0`) and a browser available during the first login. Install a patched Node.js separately; `npx` downloads the MCP package. The minimum patch requirement includes the 2026-12-09 Node.js security fixes.
 - A [Re:port Flow](https://re-port-flow.com) account (either way).
 
 ### Supported protocol revisions
@@ -88,7 +100,7 @@ Both transports (stdio / Streamable HTTP) serve two MCP protocol generations fro
 
 Version selection is automatic on both transports: modern clients probe with `server/discover`, legacy clients keep sending `initialize` — no configuration is required on either side, and existing connections keep working unchanged.
 
-Either handshake also returns MCP `instructions`: a short brief telling the connected AI what Re:port Flow does and how to reach a first PDF (gallery search → copy → parameters → generate), so it can offer to create a document right after you connect instead of waiting to be asked. How closely a client follows those instructions is up to that client.
+Either handshake also returns MCP `instructions`: a short brief telling the connected AI what Re:port Flow does and how to reach a first PDF (gallery search → copy → parameters → generate), so it can offer to create a document right after you connect instead of waiting to be asked (connections via `?directory=1` and the ChatGPT App get a version without that offer and without upgrade promotion). How closely a client follows those instructions is up to that client.
 
 ### A2A (Agent2Agent)
 
@@ -246,18 +258,52 @@ an `Authorization` header — see
 | `list_templates` | List available designs |
 | `get_design_parameters` | Fetch the parameter schema for a design |
 | `generate_pdf_sync` / `_async` | Generate one PDF (sync returns path; async returns request ID) |
-| `generate_pdfs_sync` / `_async` | Generate many PDFs (returns a ZIP) |
+| `generate_pdfs_sync` / `_async` | Generate many PDFs. `generate_pdfs_sync` (stdio only) writes a single ZIP; `generate_pdfs_async` returns a request id and the output-history page URL (download the ZIP with `download_zip`, stdio only) |
 | `get_generation_status` | Check an async request (`requestId`): `processing` / `completed` / `failed`, with the failure `code` and `message` |
 | `download_file` / `download_zip` | Download artifacts produced by async tools (stdio only). Returns `FILE_NOT_READY` + seconds to wait while the file is still being generated |
 | `suggest_params` | Translate a natural-language brief into a `params` JSON via MCP Sampling (requires a Sampling-capable client) |
 | `search` / `fetch` | ChatGPT connector convention tools (single string argument), **closed-world** (`openWorldHint: false`) — they only read your own workspace's internal template catalog, never the web. `search` resolves templates by name; `fetch` returns a template's parameter schema by id. Thin wrappers over `list_templates` / `get_design_parameters` so ChatGPT (incl. Plus/Pro without Developer Mode) can discover and inspect templates. |
-| `search_gallery_templates` | Search the **public template gallery** (no auth needed) by keyword/category. Returns candidate templates that are *not yet* in your workspace — their `slug` cannot be used for PDF generation until copied. The query is split on spaces and each word is matched (case-insensitively) against the title, description, tags and category (the slug is only matched against the whole query); templates matching **every** word are returned in `items` (generic words such as `pdf` or `template` do not have to match). A few English words also match templates listed under another word (`quotation` → Estimate / 見積もり, `resume` → 職務経歴書). When no template matches every word, templates matching only some of the words are returned separately in `partialMatches` (with `matchType: "partial"` and each candidate's `matchedTerms`); they are not counted in `matchedCount`. |
-| `get_gallery_template` | Fetch full details of one public gallery template by `slug` (no auth needed) |
+| `search_gallery_templates` | Search the **public template gallery** (no auth needed over stdio; over remote HTTP it needs a connected Re:port Flow account, any workspace role) by keyword/category. Returns candidate templates that are *not yet* in your workspace — their `slug` cannot be used for PDF generation until copied. The query is split on spaces and each word is matched (case-insensitively) against the title, description, tags and category (the slug is only matched against the whole query); templates matching **every** word are returned in `items` (generic words such as `pdf` or `template` do not have to match). A few English words also match templates listed under another word (`quotation` → Estimate / 見積もり, `resume` → 職務経歴書). When no template matches every word, templates matching only some of the words are returned separately in `partialMatches` (with `matchType: "partial"` and each candidate's `matchedTerms`); they are not counted in `matchedCount`. |
+| `get_gallery_template` | Fetch full details of one public gallery template by `slug` (no auth needed over stdio; over remote HTTP it needs a connected Re:port Flow account, any workspace role) |
 | `copy_gallery_template` | **Write tool.** Copy a gallery template into the workspace you authorized (the target workspace is fixed by your access token and cannot be passed as an argument). Returns `designId` + `version` ready for `get_design_parameters` / `generate_pdf_sync`. Each call creates a new design — it never reuses a previous copy. |
-| `open_design_editor` | **ChatGPT App only** (remote HTTP with `?widgets=1`, or a token issued to ChatGPT — OAuth client `chatgpt-app` or `client_platform: chatgpt` — on the fixed URL after the API accepts the token), **paid plans only** (not shown to Free workspaces). Opens a template in an in-chat editor widget: preview image, editable text, and an "Open in ReportFlow" link. Read-only. Returns page / object IDs and the `revision` used to plan changes. |
-| `create_blank_design` | **Write tool. ChatGPT App only, paid plans only, editor role or above.** Creates one blank template (name, optional paper size A3 / A4 / A5 / A6 / B3 / B4 / B5 / B6 and orientation; default A4 portrait) in the workspace you authorized, then opens it in the same editor widget as `open_design_editor` so the model can continue with `preview_design_changes`. Use it only when the user explicitly asks for a new template from scratch; no gallery template or existing `designId` is needed. Calls carrying the same `requestId` never create a second template (the tool returns the `requestId` when the outcome is unknown, so a retry reuses it). If only opening the editor fails, the created `designId` is returned to resume with `open_design_editor` instead of creating again. |
-| `preview_design_changes` | **ChatGPT App only, paid plans only.** Renders a proposed batch of design operations *without saving it*, and returns the `baseRevision` it was computed from plus a `proposalToken` that `apply_design_changes` requires. Nothing is written until the user presses "Apply" in the widget. |
-| `apply_design_changes` | **ChatGPT App only, paid plans only, called from the widget's "Apply" button** (hidden from the model via `_meta.ui.visibility: ["app"]`). Writes the previewed batch only: it requires the `proposalToken` returned by `preview_design_changes` (a signature over the design, version, base revision and batch, keyed from the request's access token), so a batch that was not previewed is rejected before the API is called. Requires editor role or above. Rejected with a conflict if the template changed after the preview (`expectedRevision`); retrying with the same `executionId` never applies twice. |
+| `get_public_form` | Read the input fields of a **public form** shared as `https://re-port-flow.com/forms/#...`, plus a blank `params` object to fill in. Works for any signed-in Re:port Flow account, whatever the workspace role; you do not have to belong to the publisher's workspace. Only official `/forms/#` URLs are accepted — anything else is rejected before any request is sent. |
+| `generate_pdf_from_public_form` | **Write tool.** Generate one PDF from a public form URL and `params`. Returns a download link valid for one hour (stdio also saves the file locally). The publisher must have allowed AI tools for that form. The PDF and the entered values stay in the publisher's workspace and use the publisher's output pages. Each call uses one attempt, failures included: the publisher sets the form's total, and one account can run the same form up to 10 times in 24 hours. |
+| `list_public_form_pdfs` | List the PDFs **you** generated with `generate_pdf_from_public_form` (latest 20), with fresh one-hour download links. Never shows other respondents' PDFs or the publisher's workspace. |
+| `open_design_editor` | **ChatGPT App only** (remote HTTP with `?widgets=1`, or a token issued to ChatGPT — OAuth client `chatgpt-app` or `client_platform: chatgpt` — on the fixed URL after the API accepts the token), **all plans including Free** (not shown when the workspace has no active plan or an unrecognized plan type). Opens a template in an in-chat editor widget: preview image, editable text, and an "Open in ReportFlow" link. Read-only. Returns page / object IDs and the `revision` used to plan changes. Large templates are summarized up to a fixed size; what did not fit is reported as `omittedPages` / `pages[].omittedObjects` with `pages[].nextObjectOffset`, and objects whose descendants were cut (nesting depth or size) carry `childrenOmitted`. The optional `pages` (1-based page numbers), `objectOffset` and `parentObjectId` inputs fetch the rest. Also shown to allow-listed Claude connections on staging (see *Template editing in Claude* below), and to Claude connected to the `?widgets=1` URL (see *Claude on the `?widgets=1` URL* below). |
+| `create_blank_design` | **Write tool. ChatGPT App only (also Claude connected to the `?widgets=1` URL, see below), all plans including Free, editor role or above.** Creates one blank template (name, optional paper size A3 / A4 / A5 / A6 / B3 / B4 / B5 / B6 and orientation; default A4 portrait) in the workspace you authorized, then opens it in the same editor widget as `open_design_editor` so the model can continue with `preview_design_changes`. Use it only when the user explicitly asks for a new template from scratch; no gallery template or existing `designId` is needed. Calls carrying the same `requestId` never create a second template (the tool returns the `requestId` when the outcome is unknown, so a retry reuses it). If only opening the editor fails, the created `designId` is returned to resume with `open_design_editor` instead of creating again. |
+| `preview_design_changes` | **ChatGPT App only, all plans including Free.** Renders a proposed batch of design operations *without saving it*, and returns the `baseRevision` it was computed from plus a `proposalToken` that `apply_design_changes` requires. Pass `pageSize` (`widthMm` / `heightMm`) to change the paper size or orientation of the whole template, with or without a batch. Nothing is written until the user presses "Apply" in the widget. Also shown to allow-listed Claude connections on staging (see *Template editing in Claude* below), and to Claude connected to the `?widgets=1` URL (see *Claude on the `?widgets=1` URL* below). |
+| `apply_design_changes` | **ChatGPT App only, all plans including Free, called from the widget's "Apply" button** (hidden from the model via `_meta.ui.visibility: ["app"]`). Writes the previewed batch only: it requires the `proposalToken` returned by `preview_design_changes` (a signature over the design, version, base revision, batch, requested page size and the paper size at preview time, keyed from the request's access token), so a batch that was not previewed is rejected before the API is called. Requires editor role or above. Rejected with a conflict if the template or its paper size changed after the preview (`expectedRevision` and the paper size carried in `proposalToken`); retrying with the same `executionId` never applies twice. Also shown to allow-listed Claude connections on staging (see *Template editing in Claude* below), and to Claude connected to the `?widgets=1` URL (see *Claude on the `?widgets=1` URL* below). |
+| `register_design_image` | **Write tool. ChatGPT App only, editor role or above. Enabled on staging, or where `REPORTFLOW_DESIGN_IMAGE_IMPORT=1` is set (production sets it in `wrangler.jsonc`); `0` turns it off.** Receives one image from the conversation (PNG / JPEG, up to 10 MB) and returns an `imageKey` plus a ready-made `update_page` operation for `preview_design_changes`. It never changes a template: the background changes only when the user presses "Apply". Documents (PDF, Office files) are refused — ChatGPT has to turn the page into an image first. The file is fetched only from ChatGPT's file hosts (`REPORTFLOW_CHATGPT_FILE_HOSTS`, comma-separated) and redirects are not followed. Images that are never applied expire. |
+
+#### Template editing in Claude (staging verification only)
+
+The editor tools above can also be shown to Claude (claude.ai / Claude Desktop, MCP Apps) **on staging only**, and only for allow-listed workspaces and OAuth clients. It is off by default. The profile is enabled only when **all** of these hold; otherwise the catalog is unchanged:
+
+- `NODE_ENV` is `staging` (it cannot be turned on in production)
+- `REPORTFLOW_CLAUDE_EDITOR=1` (remove it, or set `0`, to stop the profile)
+- the upstream API accepted the request's Bearer token
+- the workspace verified by the upstream is in `REPORTFLOW_CLAUDE_EDITOR_WORKSPACE_IDS` (comma-separated, exact match)
+- the token's `client_id` is in `REPORTFLOW_CLAUDE_EDITOR_CLIENT_IDS` (comma-separated, exact match). Claude connections made after this server started advertising Client ID Metadata Documents use a fixed URL as `client_id` (`https://claude.ai/oauth/mcp-oauth-client-metadata` for claude.ai) instead of a per-connection `dcr-…` value. After reconnecting, take the new value from the `claude_editor_profile` log. The URL is shared by every claude.ai connection, so the workspace allow-list is what limits who gets the profile
+- the request is not on the ChatGPT route: connect with the plain URL. A URL with `?widgets=1`, or a token issued to ChatGPT, keeps the ChatGPT catalog and the profile is not evaluated further
+
+Optional: `REPORTFLOW_CLAUDE_EDITOR_APPLY=live` connects the widget's "Apply" button to the real `apply_design_changes`. Without it (the default), "Apply" returns a no-write diagnostic result. This setting does not affect whether the profile is enabled.
+
+Claude gets `open_design_editor` and `preview_design_changes` linked to the editor widget through the standard `_meta.ui.resourceUri`, and `apply_design_changes` hidden from the model (`_meta.ui.visibility: ["app"]`). `create_blank_design`, image import and ChatGPT-only metadata are not exposed. Workspace roles, scopes and plan checks are unchanged.
+
+Logs (no tokens or template contents):
+
+- `claude_editor_profile`: one line per MCP request (the HTTP server is stateless). Written only when `NODE_ENV=staging` and `REPORTFLOW_CLAUDE_EDITOR=1`, the upstream accepted a non-ChatGPT token, the workspace is allow-listed and the plain URL is used. It has `enabled: true`, `apply` and `clientId` when the profile is enabled, or `enabled: false` and `reason: client_not_allowed` when the client is not allow-listed. `clientId` (the token's `client_id`) is included whenever the token has one, so connect from an allow-listed workspace to learn the value for `REPORTFLOW_CLAUDE_EDITOR_CLIENT_IDS`. Requests from other workspaces are not logged.
+- `claude_editor_result_size`: result size and image counts of `open_design_editor` / `preview_design_changes` (and `create_blank_design` on the `?widgets=1` route below). Also written in production for the `?widgets=1` connections described below. Each line has `route` (`claude_profile` or `widgets_non_chatgpt`), `mcpClient` (the kind of name the client gave at initialize, such as `claude` or `chatgpt`; `other` when it is unknown, which is common over HTTP) and, on HTTP, `clientKind` (the kind of OAuth client: `claude` for claude.ai's Client ID Metadata Document, `dcr`, `other` or `none`; never the client ID itself). A ChatGPT connection whose token was not recognized as ChatGPT's shows up as `dcr` or `other`, mixed with other clients, so look at the share of `dcr` / `other` rows and at `mcpClient: chatgpt` rather than expecting `clientKind: chatgpt`.
+- `claude_editor_apply_diagnostic`: `executionId` and whether a `proposalToken` was sent.
+
+#### Claude on the `?widgets=1` URL
+
+Claude can also be connected to the ChatGPT URL (`?widgets=1`). That route keeps the ChatGPT catalog, but unless the upstream API accepted a token issued to ChatGPT (OAuth client `chatgpt-app` or `client_platform: chatgpt`), the editor tools are adjusted so Claude can show the editor widget and its "Apply" button:
+
+- `open_design_editor`, `create_blank_design` and `preview_design_changes` also carry the standard `_meta.ui.resourceUri` (Claude does not read `openai/outputTemplate`), and their descriptions say "Claude" instead of "ChatGPT"
+- preview images are included only as far as the whole result stays under 140,000 bytes, because Claude does not render the widget for results over about 150,000 characters. They are re-encoded smaller (long edge 800 px, JPEG quality 60) and sent to the widget only, not to the model. The template summary itself is not trimmed, so a very large template can still exceed the limit. The Claude verification profile above uses the same limits
+
+Connections whose token is recognized as ChatGPT's are unchanged.
 
 ### Resources (attachable as AI context)
 
@@ -290,6 +336,11 @@ keychain, or a `chmod-0600` file fallback) and are sent only to Re:port Flow's
 own services — during the OAuth login, and as a `Bearer` credential on each
 authenticated API call (listing templates, generating or downloading PDFs).
 They are never shared with any third party.
+
+When you generate a PDF from someone else's public form, the values you enter
+and the PDF are stored in the form publisher's workspace, where the publisher
+can see them. The returned link opens the PDF for anyone who has it, for one
+hour.
 
 For the full privacy policy — what is collected, how long it is retained, and
 how it is handled — see: **[lp.re-port-flow.com](https://lp.re-port-flow.com)**

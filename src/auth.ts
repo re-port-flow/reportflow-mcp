@@ -60,10 +60,17 @@ export class AuthRequiredError extends Error {
    */
   readonly retryAttempted: boolean;
 
+  /**
+   * refresh したあとの再送で起きた元の失敗。ログインは済んでいるので、呼び出し側は
+   * これを見て、再認証の案内ではなく本当の理由を出せる。再送していなければ undefined。
+   */
+  readonly retryError?: unknown;
+
   constructor(
     detail?: string,
     mode: 'stdio' | 'http' = 'stdio',
     retryAttempted = false,
+    retryError?: unknown,
   ) {
     const action =
       mode === 'http'
@@ -77,6 +84,7 @@ export class AuthRequiredError extends Error {
     this.name = 'AuthRequiredError';
     this.mode = mode;
     this.retryAttempted = retryAttempted;
+    this.retryError = retryError;
   }
 }
 
@@ -352,6 +360,7 @@ export const requestWithAuth = async <T>(
           `401 後の再試行失敗 (${detail})`,
           'stdio',
           !definitelyRejected,
+          retryErr,
         );
       }
     }

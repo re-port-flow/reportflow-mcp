@@ -32,7 +32,7 @@ import { fetchJson, HttpError } from './http.js';
 import { decodeJwtPayload } from './jwt.js';
 import {
   capabilitiesForRoleAndPlan,
-  isPaidPlanType,
+  isDesignEditPlanType,
   PUBLIC_CAPABILITIES,
   roleFromAuthTypeCode,
   type WorkspaceCapability,
@@ -101,10 +101,10 @@ export type RoleResolution =
       role: WorkspaceRole;
       workspaceId: string;
       /**
-       * ワークスペースが有料プランか（PRJ-3-2704。`planType.planType` が FREE 以外）。
-       * 省略は「有料ではない」（fail-closed）。
+       * ワークスペースが ChatGPT 内のデザイン編集を使えるプランか（PRJ-3-3298。
+       * `planType.planType` が FREE を含む既知のプラン）。省略は「使えない」（fail-closed）。
        */
-      paidPlan?: boolean;
+      designEditPlan?: boolean;
     }
   | { status: 'unauthenticated'; reason: string }
   | { status: 'forbidden'; reason: string }
@@ -238,17 +238,17 @@ export const parseWorkspaceRole = (
   // 契約外のコード (未知ロール) はここでは `resolved` として返す。上流は正しく
   // 応答しており、読めた値がこちらの知らないロールだった、という別の事実だから。
   // capability 側で `UNKNOWN` → public のみに落とす。
-  // プランは「読めなければ有料ではない」に倒す（ロールと違い、欠落は契約上ありうる:
+  // プランは「読めなければ編集を使えない」に倒す（ロールと違い、欠落は契約上ありうる:
   // 有効なプラン行が無いワークスペースでは planType が省略される）
   const planType = matched[0].planType;
   return {
     status: 'resolved',
     role: roleFromAuthTypeCode(raw),
     workspaceId,
-    paidPlan:
+    designEditPlan:
       planType !== null &&
       typeof planType === 'object' &&
-      isPaidPlanType(planType.planType),
+      isDesignEditPlanType(planType.planType),
   };
 };
 
@@ -343,13 +343,25 @@ export const resolveWorkspaceRole = async (
   // ここで読むのは**上流へ送るのと同じトークン**の claim なので、値をすり替える
   // 余地は無い (署名検証はしないが、検証するのは上流 API 側)。claim が無い /
   // 壊れているトークンは、そもそもワークスペースにバインドされていない。
-  const workspaceId = decodeJwtPayload(token)?.workspace_id;
+  const claims = decodeJwtPayload(token);
+  const workspaceId = claims?.workspace_id;
   if (typeof workspaceId !== 'string' || workspaceId.length === 0) {
     return { status: 'unauthenticated', reason: 'no-workspace-claim' };
   }
 
-  const key = cacheKeyFor(headers['Authorization'] ?? '', workspaceId);
   const now = Date.now();
+  // **期限切れと分かっているトークンでは上流へ問い合わせない** (PRJ-3-3360)。
+  // 期限切れの JWT は二度と受理されないのに、失敗は負キャッシュしないので、
+  // 期限切れのトークンを持ち続けるクライアントの要求 1 回ごとに上流の
+  // `GET /workspace/list` が 401 になっていた (本番で 1 日 2 万件)。
+  // キャッシュより前に見るので、TTL 内に期限が来たトークンもここで落ちる。
+  // `exp` は署名検証前の値だが、これで決めるのは「上流へ聞かずに 401 にする」
+  // ことだけで、権限を与える向きには使わない (偽の `exp` で得られるのは 401 だけ)。
+  if (isExpiredAt(claims?.exp, now)) {
+    return { status: 'unauthenticated', reason: 'token-expired' };
+  }
+
+  const key = cacheKeyFor(headers['Authorization'] ?? '', workspaceId);
   pruneCache(now);
 
   // `fresh` は、同じキーの引き直しが走っていればそれに合流する。クールダウン判定を
@@ -397,12 +409,52 @@ export const resolveWorkspaceRole = async (
   return request;
 };
 
+/**
+ * 手元の時計で期限切れと決めるときの余裕 (PRJ-3-3360)。
+ *
+ * 上流 (reposts-api) は `exp` ちょうどで拒否する (clockTolerance なし)。このサーバーの
+ * 時計が上流より進んでいると、上流ではまだ有効なトークンを手元で弾いてしまうので、
+ * `exp` を過ぎてからこの時間までは上流に判断させる。その間に上流が拒否すれば
+ * `upstream-401` になり、結果 (401) は同じ。余裕を持たせて失うのは、その間の
+ * 上流への問い合わせだけ。
+ */
+export const TOKEN_EXPIRY_LEEWAY_MS = 30_000;
+
+/**
+ * `exp` (UNIX 秒) が `now` (ミリ秒) の時点で、余裕を含めても過ぎているか。
+ *
+ * 数値でない・有限でない `exp` は「期限が分からない」なので期限切れにしない
+ * (上流に判断させる)。
+ */
+export const isExpiredAt = (exp: unknown, now: number): boolean =>
+  typeof exp === 'number' &&
+  Number.isFinite(exp) &&
+  exp * 1000 + TOKEN_EXPIRY_LEEWAY_MS <= now;
+
+/**
+ * Bearer は付いているが、そのトークンが使えないと分かった解決結果か (PRJ-3-3360)。
+ *
+ * 期限切れ (手元の `exp` で判定) と、上流がトークンを 401 で拒否したときだけ。
+ * HTTP はこのとき MCP の認可仕様どおり 401 + `WWW-Authenticate` を返し、クライアントに
+ * トークンの更新を促す。`no-workspace-claim` は含めない: 上流がそのトークンを
+ * 拒否したとは限らず、従来どおり公開ツールの一覧で応答する。
+ */
+export const isRejectedTokenResolution = (
+  resolution: RoleResolution,
+): boolean =>
+  resolution.status === 'unauthenticated' &&
+  (resolution.reason === 'token-expired' ||
+    resolution.reason === 'upstream-401');
+
 /** 解決結果から capability 集合を決める (解決できなければ public のみ)。 */
 export const capabilitiesFor = (
   resolution: RoleResolution,
 ): ReadonlySet<WorkspaceCapability> =>
   resolution.status === 'resolved'
-    ? capabilitiesForRoleAndPlan(resolution.role, resolution.paidPlan === true)
+    ? capabilitiesForRoleAndPlan(
+        resolution.role,
+        resolution.designEditPlan === true,
+      )
     : PUBLIC_CAPABILITIES;
 
 /**

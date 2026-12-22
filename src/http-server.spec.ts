@@ -4,6 +4,7 @@ import {
   PROTOCOL_VERSION_META_KEY,
 } from '@modelcontextprotocol/server';
 import type { Server } from 'node:http';
+import { connect, type AddressInfo, type Socket } from 'node:net';
 import {
   buildHttpApp,
   isAllowedHost,
@@ -12,6 +13,7 @@ import {
   MCP_HTTP_RATE_LIMIT_MAX,
   MCP_HTTP_RATE_LIMIT_WINDOW_MS,
   parsePort,
+  logUnresolvedWorkspaceRole,
   refreshRoleForCalls,
   startHttpServer,
   requiredCapabilitiesOf,
@@ -19,6 +21,12 @@ import {
 import { MCP_RESOURCE_URL, REPORTFLOW_OAUTH_ISSUER_URL } from './config';
 import { fixedAuthorization } from './integration/helpers/createTestClient';
 import type { WorkspaceAuthorization } from './workspace-role';
+import {
+  clearProbeFetches,
+  PDF_DOWNLOAD_PROBE_IP_RATE_LIMIT_PER_MINUTE,
+  probePdfFor,
+  recentProbeFetches,
+} from './tools/pdf-download-probe';
 
 /**
  * 上流応答モックの本文ストリーム。
@@ -206,6 +214,283 @@ describe('http-server', () => {
     });
   });
 
+  // PRJ-3-3210: 検証用ダミー PDF の配信は staging だけ
+  describe('GET /probe/pdf-download/:name', () => {
+    const saved = { ...process.env };
+    afterEach(() => {
+      process.env = { ...saved };
+    });
+
+    it('staging では固定の 2 つだけを PDF で返す', async () => {
+      process.env.NODE_ENV = 'staging';
+      // 外から =0 が渡っていても、staging の既定で配信される前提で検証する
+      delete process.env.REPORTFLOW_PDF_DOWNLOAD_PROBE;
+      const probeApp = buildHttpApp();
+      const res = await request(probeApp)
+        .get('/probe/pdf-download/reportflow-probe-invoice-path.pdf')
+        .buffer(true)
+        .parse((r, cb) => {
+          const chunks: Buffer[] = [];
+          r.on('data', (c: Buffer) => chunks.push(c));
+          r.on('end', () => cb(null, Buffer.concat(chunks)));
+        })
+        .expect(200);
+      expect(res.headers['content-type']).toContain('application/pdf');
+      // ASCII 名はそのまま filename に入る（保存名から読んだ欄を見分けるため）
+      expect(res.headers['content-disposition']).toBe(
+        `attachment; filename="reportflow-probe-invoice.pdf"; filename*=UTF-8''reportflow-probe-invoice.pdf`,
+      );
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect((res.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+
+      const ja = await request(probeApp)
+        .get('/probe/pdf-download/reportflow-probe-ja-path.pdf')
+        .expect(200);
+      // 日本語名は filename に別の名前、filename* に日本語名
+      expect(ja.headers['content-disposition']).toBe(
+        `attachment; filename="reportflow-probe-ja-fallback.pdf"; filename*=UTF-8''${encodeURIComponent('ReportFlow検証_請求書.pdf')}`,
+      );
+
+      await request(probeApp).get('/probe/pdf-download/other.pdf').expect(404);
+      // 元のファイル名のパスでは配信しない（パスの名前はほかの欄と別）
+      await request(probeApp)
+        .get('/probe/pdf-download/reportflow-probe-invoice.pdf')
+        .expect(404);
+    });
+
+    it('取得のログに method を残し、HEAD と GET を区別できる', async () => {
+      process.env.NODE_ENV = 'staging';
+      delete process.env.REPORTFLOW_PDF_DOWNLOAD_PROBE;
+      const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        const probeApp = buildHttpApp();
+        const path = '/probe/pdf-download/reportflow-probe-invoice-path.pdf';
+        const head = await request(probeApp).head(path).expect(200);
+        // HEAD は本文を送らず大きさだけを返し、本文全体の ETag も計算しない
+        expect(head.headers['content-length']).toBe(
+          String(probePdfFor('reportflow-probe-invoice.pdf').length),
+        );
+        expect(head.headers.etag).toBeUndefined();
+        await request(probeApp).get(path).expect(200);
+        const fetched = logSpy.mock.calls
+          .map(([line]) => {
+            try {
+              return JSON.parse(String(line)) as Record<string, unknown>;
+            } catch {
+              return null;
+            }
+          })
+          .filter((e) => e?.event === 'pdf_download_probe_fetched');
+        expect(fetched.map((e) => e?.method)).toEqual(['HEAD', 'GET']);
+        expect(fetched[0]?.name).toBe('reportflow-probe-invoice.pdf');
+      } finally {
+        logSpy.mockRestore();
+      }
+    });
+
+    it('詰め物つきの PDF は同時に 2 本までしか返さず、送り終わったら次を受け付ける', async () => {
+      process.env.NODE_ENV = 'staging';
+      delete process.env.REPORTFLOW_PDF_DOWNLOAD_PROBE;
+      const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+      const server = buildHttpApp().listen(0);
+      const sockets: Socket[] = [];
+      try {
+        await new Promise<void>((r) => server.once('listening', () => r()));
+        const { port } = server.address() as AddressInfo;
+        const path =
+          '/probe/pdf-download/reportflow-probe-invoice-path.pdf?kb=20480';
+        // 読まない接続を 2 本開き、20MB の応答を送り終わらない状態にする
+        for (let i = 0; i < 2; i++) {
+          const s = connect(port, '127.0.0.1');
+          sockets.push(s);
+          await new Promise<void>((r) => s.once('connect', () => r()));
+          await new Promise<void>((r) => {
+            s.once('data', () => {
+              s.pause();
+              r();
+            });
+            s.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\n\r\n`);
+          });
+        }
+        clearProbeFetches();
+        const busy = await request(server).get(path);
+        expect(busy.status).toBe(503);
+        // 断った取得も記録に残す（取りに来ていないのと区別する）
+        expect(recentProbeFetches().map((f) => f.status)).toEqual([503]);
+        clearProbeFetches();
+        // 小さい詰め物でも数える（1MB 未満を並べてもメモリを増やせないように）
+        await request(server)
+          .get('/probe/pdf-download/reportflow-probe-invoice-path.pdf?kb=1')
+          .expect(503);
+        // 詰め物の無い PDF は制限しない
+        await request(server)
+          .get('/probe/pdf-download/reportflow-probe-invoice-path.pdf')
+          .expect(200);
+        // 接続が切れたら枠が戻る
+        sockets.forEach((s) => s.destroy());
+        // 枠は応答の close で戻るので、固定の待ち時間ではなく期限つきで取り直す
+        let status = 503;
+        for (let i = 0; i < 40 && status !== 200; i++) {
+          status = (await request(server).get(path)).status;
+          if (status !== 200) await new Promise((r) => setTimeout(r, 50));
+        }
+        expect(status).toBe(200);
+      } finally {
+        sockets.forEach((s) => s.destroy());
+        await new Promise((r) => server.close(() => r(undefined)));
+        logSpy.mockRestore();
+        clearProbeFetches();
+      }
+    });
+
+    it('本文を読まずに接続を保つクライアントは、送信の期限で切って枠を戻す', async () => {
+      process.env.NODE_ENV = 'staging';
+      delete process.env.REPORTFLOW_PDF_DOWNLOAD_PROBE;
+      const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+      const server = buildHttpApp({ probePaddedSendTimeoutMs: 2_000 }).listen(
+        0,
+      );
+      const sockets: Socket[] = [];
+      try {
+        await new Promise<void>((r) => server.once('listening', () => r()));
+        const { port } = server.address() as AddressInfo;
+        const path =
+          '/probe/pdf-download/reportflow-probe-invoice-path.pdf?kb=20480';
+        // 2 本を開いて確かめ終えるまで期限が来ないよう、期限は 2 秒にしてある（並列実行で遅いときの余裕）
+        for (let i = 0; i < 2; i++) {
+          const s = connect(port, '127.0.0.1');
+          sockets.push(s);
+          await new Promise<void>((r) => s.once('connect', () => r()));
+          await new Promise<void>((r) => {
+            s.once('data', () => {
+              s.pause();
+              r();
+            });
+            s.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\n\r\n`);
+          });
+        }
+        // 枠の確認は小さい詰め物で行う（20MB を取り直すと、それ自体が期限で切られる）
+        const small =
+          '/probe/pdf-download/reportflow-probe-invoice-path.pdf?kb=1';
+        await request(server).get(small).expect(503);
+        // クライアントは読まないまま接続を保つ。サーバーが期限で切ると枠が戻る
+        // （一時停止したクライアントには切断が届かないので、サーバー側の枠で確かめる）
+        let status = 503;
+        // 取り直しは IP の回数上限（60 回/分）に届かない 50 回まで
+        for (let i = 0; i < 50 && status !== 200; i++) {
+          status = (await request(server).get(small)).status;
+          if (status !== 200) await new Promise((r) => setTimeout(r, 200));
+        }
+        expect(status).toBe(200);
+        // 期限で切った 2 本は、200 とは別に 504 として残る（ホストが断ったのと見分けるため）。
+        // 2 本は開いた時刻がずれるので、1 本目が切れた時点で上の取り直しが通る。2 本目も出そろうまで待つ
+        const timedOut = () =>
+          recentProbeFetches().filter((f) => f.status === 504);
+        for (let i = 0; i < 50 && timedOut().length < 2; i++) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        expect(timedOut().map((f) => f.paddingKb)).toEqual([20480, 20480]);
+      } finally {
+        sockets.forEach((s) => s.destroy());
+        await new Promise((r) => server.close(() => r(undefined)));
+        logSpy.mockRestore();
+        clearProbeFetches();
+      }
+    }, 30_000);
+
+    // 60 回の取得を順に送るので、並列実行で遅いときに既定の 5 秒で切られないようにする
+    it('同じ IP からの取得回数に上限をかける', async () => {
+      process.env.NODE_ENV = 'staging';
+      delete process.env.REPORTFLOW_PDF_DOWNLOAD_PROBE;
+      const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        const probeApp = buildHttpApp();
+        const path = '/probe/pdf-download/reportflow-probe-invoice-path.pdf';
+        for (let i = 0; i < PDF_DOWNLOAD_PROBE_IP_RATE_LIMIT_PER_MINUTE; i++) {
+          await request(probeApp).head(path).expect(200);
+        }
+        clearProbeFetches();
+        // 不正な名前は回数に数えない（上限を超えた最初の 1 件を正しい取得に使わせる）
+        await request(probeApp)
+          .head('/probe/pdf-download/other.pdf')
+          .expect(404);
+        await request(probeApp).head(path).expect(429);
+        await request(probeApp).head(path).expect(429);
+        // 断った取得も記録に残す（取りに来ていないのと区別する）。ただし窓ごとに最初の 1 件だけ
+        expect(recentProbeFetches().map((f) => f.status)).toEqual([429]);
+      } finally {
+        logSpy.mockRestore();
+        clearProbeFetches();
+      }
+    }, 30_000);
+
+    it('取得をメモリに記録し（fetch_log 用）、?kb= で大きい PDF を返す', async () => {
+      process.env.NODE_ENV = 'staging';
+      delete process.env.REPORTFLOW_PDF_DOWNLOAD_PROBE;
+      clearProbeFetches();
+      const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        const probeApp = buildHttpApp();
+        const path = '/probe/pdf-download/reportflow-probe-invoice-path.pdf';
+        const res = await request(probeApp)
+          .get(`${path}?kb=32`)
+          .set('User-Agent', 'probe-test-agent')
+          .buffer(true)
+          .parse((r, cb) => {
+            const chunks: Buffer[] = [];
+            r.on('data', (c: Buffer) => chunks.push(c));
+            r.on('end', () => cb(null, Buffer.concat(chunks)));
+          })
+          .expect(200);
+        expect(res.body as Buffer).toEqual(
+          probePdfFor('reportflow-probe-invoice.pdf', 32),
+        );
+        await request(probeApp).get(`${path}?kb=99999`).expect(400);
+        await request(probeApp).get(`${path}?kb=abc`).expect(400);
+        const fetches = recentProbeFetches();
+        expect(fetches).toHaveLength(1);
+        expect(fetches[0]).toMatchObject({
+          method: 'GET',
+          name: 'reportflow-probe-invoice.pdf',
+          paddingKb: 32,
+          status: 200,
+          userAgent: 'probe-test-agent',
+        });
+      } finally {
+        logSpy.mockRestore();
+        clearProbeFetches();
+      }
+    });
+
+    // スイッチの値でルートの登録が変わることを、HTTP の応答で確かめる
+    it.each([
+      ['staging + =0 は配信しない', 'staging', '0', false],
+      ['production + =1 は配信する', 'production', '1', true],
+    ] as const)('%s', async (_label, nodeEnv, flag, served) => {
+      process.env.NODE_ENV = nodeEnv;
+      process.env.REPORTFLOW_PDF_DOWNLOAD_PROBE = flag;
+      const res = await request(buildHttpApp()).get(
+        '/probe/pdf-download/reportflow-probe-invoice-path.pdf',
+      );
+      if (served) {
+        expect(res.status).toBe(200);
+        expect(res.headers['content-type']).toContain('application/pdf');
+      } else {
+        expect(res.status).toBe(404);
+      }
+    });
+
+    it('production では配信しない', async () => {
+      process.env.NODE_ENV = 'production';
+      delete process.env.REPORTFLOW_PDF_DOWNLOAD_PROBE;
+      const prodApp = buildHttpApp();
+      const res = await request(prodApp).get(
+        '/probe/pdf-download/reportflow-probe-invoice-path.pdf',
+      );
+      expect(res.status).not.toBe(200);
+    });
+  });
+
   describe('GET /favicon.ico', () => {
     it('200 + image Content-Type + 非空 body を返す', async () => {
       const res = await request(app).get('/favicon.ico').expect(200);
@@ -268,6 +553,60 @@ describe('http-server', () => {
       expect(pathfulMetadata).toEqual(pathlessMetadata);
       expect(pathBased.headers['cache-control']).toContain('no-cache');
     });
+
+    // Claude のコネクタ要件: 401 が指す PRM の resource は接続 URL と完全一致 (PRJ-3-3484)
+    it.each(['tools/call', 'prompts/get'])(
+      '未認証の %s の 401 は、resource が接続 URL と一致する PRM を指す',
+      async (method) => {
+        const res = await request(app)
+          .post('/mcp')
+          .set('Content-Type', 'application/json')
+          .set('Accept', 'application/json, text/event-stream')
+          .send({
+            jsonrpc: '2.0',
+            id: 1,
+            method,
+            params: { name: 'list_templates', arguments: {} },
+          })
+          .expect(401);
+
+        const pointer = /resource_metadata="([^"]+)"/.exec(
+          res.headers['www-authenticate'] ?? '',
+        )?.[1];
+        expect(pointer).toBe(
+          'https://mcp.re-port-flow.com/.well-known/oauth-protected-resource/mcp',
+        );
+        const metadata = await request(app)
+          .get(new URL(pointer!).pathname)
+          .expect(200);
+        expect(metadata.body.resource).toBe('https://mcp.re-port-flow.com/mcp');
+      },
+    );
+
+    // ルートを接続 URL にした既存クライアントには、従来どおりルートの PRM を案内する
+    it.each([
+      ['/', ''],
+      ['/mcp/', '/mcp'],
+    ])(
+      '%s への未認証の tools/call の 401 は resource_metadata%s を指す',
+      async (path, suffix) => {
+        const res = await request(app)
+          .post(path)
+          .set('Content-Type', 'application/json')
+          .set('Accept', 'application/json, text/event-stream')
+          .send({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'list_templates', arguments: {} },
+          })
+          .expect(401);
+
+        expect(res.headers['www-authenticate']).toContain(
+          `resource_metadata="https://mcp.re-port-flow.com/.well-known/oauth-protected-resource${suffix}"`,
+        );
+      },
+    );
   });
 
   describe('GET /robots.txt', () => {
@@ -295,6 +634,18 @@ describe('http-server', () => {
       );
       expect(res.body.token_endpoint).toBe(`${MCP_RESOURCE_URL}/token`);
       expect(res.body.code_challenge_methods_supported).toContain('S256');
+    });
+
+    // Claude が CIMD を選ぶ条件は supported=true と auth method の none の両方 (PRJ-3-3487)
+    it('CIMD を広告し、DCR の registration_endpoint も残す', async () => {
+      const res = await request(app)
+        .get('/.well-known/oauth-authorization-server')
+        .expect(200);
+      expect(res.body.client_id_metadata_document_supported).toBe(true);
+      expect(res.body.token_endpoint_auth_methods_supported).toEqual(['none']);
+      expect(res.body.registration_endpoint).toBe(
+        `${MCP_RESOURCE_URL}/register`,
+      );
     });
 
     it('Cache-Control が付与される', async () => {
@@ -368,6 +719,18 @@ describe('http-server', () => {
       expect(upstream.searchParams.getAll('resource')).toEqual([
         metadata.body.resource,
       ]);
+    });
+
+    it.each([
+      'https://claude.ai/oauth/mcp-oauth-client-metadata',
+      'https://claude.ai/oauth/claude-code-client-metadata',
+      'https://client.example/meta?a=1&b=%2F',
+    ])('CIMD の client_id %s を変えずに上流へ渡す', async (clientId) => {
+      const res = await request(app)
+        .get(`/authorize?client_id=${encodeURIComponent(clientId)}`)
+        .expect(302);
+      const upstream = new URL(res.headers.location);
+      expect(upstream.searchParams.getAll('client_id')).toEqual([clientId]);
     });
 
     it('issuer の path prefix (/api/v1) を保持して 302 redirect する', async () => {
@@ -1513,6 +1876,25 @@ describe('http-server', () => {
           '/.well-known/oauth-protected-resource',
         );
         expect(res.body.error).toBe('invalid_token');
+      },
+    );
+
+    // 公開ギャラリーのツールも未認証の実行は 401。ツール定義の securitySchemes が
+    // oauth2 だけなのは、この動作に合わせたもの (PRJ-3-3341)。
+    it.each(['search_gallery_templates', 'get_gallery_template'])(
+      '公開ギャラリーのツール %s も Bearer 無しの tools/call は 401',
+      async (name) => {
+        const res = await request(app)
+          .post('/mcp')
+          .set('Accept', 'application/json, text/event-stream')
+          .send({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name, arguments: { query: 'x', slug: 'x' } },
+          })
+          .expect(401);
+        expect(res.headers['www-authenticate']).toContain('Bearer');
       },
     );
 
@@ -2679,5 +3061,210 @@ describe('POST /mcp: 1 リクエストの中ではロールを 1 回だけ解決
       resolve,
     );
     expect(resolve).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /mcp: 期限切れ・上流で拒否されたトークンは 401 + WWW-Authenticate（PRJ-3-3360）', () => {
+  const rejected = (reason: string): WorkspaceAuthorization =>
+    ({
+      capabilities: new Set(['public']),
+      resolution: { status: 'unauthenticated', reason },
+    }) as WorkspaceAuthorization;
+
+  // tools/list は保護対象メソッドではない。以前は期限切れのトークンでも公開ツールの
+  // 一覧で 200 を返していたため、クライアントがトークンを更新しなかった。
+  const listTools = (app: ReturnType<typeof buildHttpApp>, bearer?: string) => {
+    const req = request(app)
+      .post('/mcp')
+      .set('Accept', 'application/json, text/event-stream');
+    if (bearer !== undefined) req.set('Authorization', `Bearer ${bearer}`);
+    return req.send({ jsonrpc: '2.0', id: 21, method: 'tools/list' });
+  };
+
+  it.each(['token-expired', 'upstream-401'])(
+    '解決結果が unauthenticated (%s) → 401 + WWW-Authenticate、解決は 1 回だけ',
+    async (reason) => {
+      const resolve = jest.fn(() => Promise.resolve(rejected(reason)));
+      const res = await listTools(
+        buildHttpApp({ resolveAuthorization: resolve }),
+        'expired-token',
+      ).expect(401);
+
+      expect(res.headers['www-authenticate']).toContain('resource_metadata=');
+      expect(res.body.error).toBe('invalid_token');
+      expect(resolve).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('tools/call でも 401 (handler へ流さない)', async () => {
+    const resolve = jest.fn(() => Promise.resolve(rejected('token-expired')));
+    await request(buildHttpApp({ resolveAuthorization: resolve }))
+      .post('/mcp')
+      .set('Accept', 'application/json, text/event-stream')
+      .set('Authorization', 'Bearer expired-token')
+      .send({
+        jsonrpc: '2.0',
+        id: 22,
+        method: 'tools/call',
+        params: { name: 'copy_gallery_template', arguments: { slug: 'x' } },
+      })
+      .expect(401);
+  });
+
+  it('上流が拒否したとは限らない unauthenticated (no-workspace-claim) は従来どおり 200', async () => {
+    const resolve = jest.fn(() =>
+      Promise.resolve(rejected('no-workspace-claim')),
+    );
+    await listTools(
+      buildHttpApp({ resolveAuthorization: resolve }),
+      'claimless-token',
+    ).expect(200);
+  });
+
+  it('上流障害 (unavailable) は 401 にしない（再認証では直らない）', async () => {
+    const resolve = jest.fn(() =>
+      Promise.resolve({
+        capabilities: new Set(['public']),
+        resolution: { status: 'unavailable', reason: 'upstream-503' },
+      } as WorkspaceAuthorization),
+    );
+    await listTools(
+      buildHttpApp({ resolveAuthorization: resolve }),
+      'valid-token',
+    ).expect(200);
+  });
+
+  it('POST 以外 (DELETE) では事前に解決しない（405 を返すだけの経路で上流を叩かない）', async () => {
+    const resolve = jest.fn(() => Promise.resolve(rejected('token-expired')));
+    const res = await request(buildHttpApp({ resolveAuthorization: resolve }))
+      .delete('/mcp')
+      .set('Authorization', 'Bearer expired-token');
+
+    expect(res.status).not.toBe(401);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it('通知だけの POST でも解決は 1 回（事前の確認で上流への問い合わせが増えない）', async () => {
+    const resolve = jest.fn(() => Promise.resolve(fixedAuthorization('READ')));
+    await request(buildHttpApp({ resolveAuthorization: resolve }))
+      .post('/mcp')
+      .set('Accept', 'application/json, text/event-stream')
+      .set('Authorization', 'Bearer valid-token')
+      .send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it('Bearer が無い tools/list は従来どおり 200（公開ツールの一覧）', async () => {
+    const resolve = jest.fn(() => Promise.resolve(rejected('no-bearer')));
+    await listTools(buildHttpApp({ resolveAuthorization: resolve })).expect(200);
+  });
+});
+
+describe('ロールを確定できなかった理由のログ (workspace_role_unresolved)', () => {
+  const unresolvedEvents = (
+    logSpy: jest.SpyInstance,
+  ): Record<string, unknown>[] =>
+    logSpy.mock.calls
+      .map(([line]) => {
+        try {
+          return JSON.parse(String(line)) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      })
+      .filter(
+        (e): e is Record<string, unknown> =>
+          e?.event === 'workspace_role_unresolved',
+      );
+
+  const postToolsList = (
+    app: ReturnType<typeof buildHttpApp>,
+    bearer?: string,
+  ) => {
+    const req = request(app)
+      .post('/mcp')
+      .set('Accept', 'application/json, text/event-stream');
+    if (bearer) req.set('Authorization', `Bearer ${bearer}`);
+    return req
+      .send({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+      .expect(200);
+  };
+
+  it('Bearer 付きで forbidden なら status と reason だけを 1 行出す', async () => {
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const forbidden = {
+        capabilities: new Set(['public']),
+        resolution: { status: 'forbidden', reason: 'workspace-not-in-list' },
+      } as WorkspaceAuthorization;
+      await postToolsList(
+        buildHttpApp({
+          resolveAuthorization: () => Promise.resolve(forbidden),
+        }),
+        'secret-token-value',
+      );
+      const events = unresolvedEvents(logSpy);
+      expect(events).toEqual([
+        {
+          event: 'workspace_role_unresolved',
+          status: 'forbidden',
+          reason: 'workspace-not-in-list',
+        },
+      ]);
+      // トークンはログに載せない
+      expect(JSON.stringify(logSpy.mock.calls)).not.toContain(
+        'secret-token-value',
+      );
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('解決できたときは出さない', async () => {
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await postToolsList(
+        buildHttpApp({
+          resolveAuthorization: () =>
+            Promise.resolve(fixedAuthorization('READ')),
+        }),
+        'dummy-token',
+      );
+      expect(unresolvedEvents(logSpy)).toEqual([]);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('Bearer の無い HTTP の tools/list では出さない', async () => {
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const unauthenticated = {
+        capabilities: new Set(['public']),
+        resolution: { status: 'unauthenticated', reason: 'no-bearer' },
+      } as WorkspaceAuthorization;
+      await postToolsList(
+        buildHttpApp({
+          resolveAuthorization: () => Promise.resolve(unauthenticated),
+        }),
+      );
+      expect(unresolvedEvents(logSpy)).toEqual([]);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('Bearer が無い未認証の一覧取得では出さない', () => {
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      logUnresolvedWorkspaceRole(
+        { status: 'unauthenticated', reason: 'no-bearer' },
+        false,
+      );
+      expect(unresolvedEvents(logSpy)).toEqual([]);
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 });

@@ -21,10 +21,9 @@
  * リソース本文としてそのまま配信する（初期疎通段階のため）。
  */
 import { MCP_APP_BRIDGE_JS } from './mcp-app-bridge';
+import { versionedWidgetUri } from './widget-uri';
 
 export const WIDGET_MIME_TYPE = 'text/html;profile=mcp-app';
-
-export const TEMPLATE_LIST_WIDGET_URI = 'ui://widget/template-list.html';
 
 export const TEMPLATE_LIST_WIDGET_HTML = `<div id="reportflow-templates" style="font-family:system-ui,-apple-system,sans-serif"></div>
 <script>
@@ -89,3 +88,9 @@ ${MCP_APP_BRIDGE_JS}
   bridge.subscribe(render);
 })();
 </script>`;
+
+/** 中身が変わると変わる URI（ChatGPT の widget キャッシュを更新させるため。widget-uri.ts） */
+export const TEMPLATE_LIST_WIDGET_URI = versionedWidgetUri(
+  'template-list',
+  TEMPLATE_LIST_WIDGET_HTML,
+);

@@ -307,6 +307,176 @@ describe('handleGeneratePdfSync', () => {
     });
   });
 
+  // PRJ-3-3210: ChatGPT App 経路だけ、同じ生成応答の PDF をモデルに渡らない _meta に載せる
+  describe('ChatGPT App 経路 (embedPdfFile)', () => {
+    const META_KEY = 'reportflow/pdfFile';
+    const bytesOf = (n: number): ArrayBuffer =>
+      new Uint8Array(n).fill(0x41).buffer;
+    const respond = (
+      buffer: ArrayBuffer,
+      extraHeaders: Record<string, string> = {},
+      arrayBuffer = jest.fn(() => Promise.resolve(buffer)),
+      cancel = jest.fn(() => Promise.resolve()),
+    ) => {
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValue({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: () => Promise.resolve({}),
+        arrayBuffer,
+        // getReader を持たない body（cancel だけ）。本文は arrayBuffer で読む経路になる
+        headers: new Headers({
+          'File-URL': DEFAULT_FILE_URL,
+          'Request-Id': DEFAULT_REQUEST_ID,
+          'X-File-Mapping': encodeURIComponent(
+            JSON.stringify([
+              { fileId: 'file-uuid-1', fileName: '請求書_山田.pdf' },
+            ]),
+          ),
+          ...extraHeaders,
+        }),
+      });
+      return { arrayBuffer, cancel };
+    };
+
+    it('1MB 以下の PDF を _meta に base64 で載せ、content (モデルに渡る) は従来と同じ', async () => {
+      respond(PDF_ARRAY_BUFFER);
+      const plain = await handleGeneratePdfSync(input, { mode: 'http' });
+      respond(PDF_ARRAY_BUFFER);
+      const result = await handleGeneratePdfSync(input, {
+        mode: 'http',
+        embedPdfFile: true,
+      });
+
+      expect(result.isError).toBeUndefined();
+      expect(result.content).toEqual(plain.content);
+      expect(JSON.stringify(result.content)).not.toContain(
+        Buffer.from(PDF_ARRAY_BUFFER).toString('base64'),
+      );
+      expect(result._meta).toEqual({
+        [META_KEY]: {
+          name: '請求書_山田.pdf',
+          mimeType: 'application/pdf',
+          size: PDF_PAYLOAD.byteLength,
+          blob: Buffer.from(PDF_ARRAY_BUFFER).toString('base64'),
+          fileUrl: DEFAULT_FILE_URL,
+        },
+      });
+      // 生成の要求は 1 回だけ (保存のためにやり直さない)
+      expect(
+        mockFetch.mock.calls.filter(([u]) =>
+          String(u).includes('/v1/file/sync/single'),
+        ),
+      ).toHaveLength(1);
+      expect(mockedFileHelper.saveTempFile).not.toHaveBeenCalled();
+    });
+
+    it('ちょうど 1MB (1,048,576 バイト) は載せ、1 バイト超えたら本体を載せない', async () => {
+      respond(bytesOf(1024 * 1024));
+      const at = await handleGeneratePdfSync(input, {
+        mode: 'http',
+        embedPdfFile: true,
+      });
+      const atMeta = at._meta![META_KEY] as { blob?: string; size: number };
+      expect(atMeta.size).toBe(1024 * 1024);
+      expect(typeof atMeta.blob).toBe('string');
+
+      respond(bytesOf(1024 * 1024 + 1));
+      const over = await handleGeneratePdfSync(input, {
+        mode: 'http',
+        embedPdfFile: true,
+      });
+      const overMeta = over._meta![META_KEY] as Record<string, unknown>;
+      expect(overMeta.blob).toBeUndefined();
+      expect(overMeta.omitted).toBe('too_large');
+      expect(overMeta.fileUrl).toBe(DEFAULT_FILE_URL);
+      expect(over.content).toEqual(at.content);
+    });
+
+    it('Content-Length が 1MB を超えるときは本文を読まない', async () => {
+      const { arrayBuffer } = respond(PDF_ARRAY_BUFFER, {
+        'Content-Length': String(1024 * 1024 + 1),
+      });
+      const result = await handleGeneratePdfSync(input, {
+        mode: 'http',
+        embedPdfFile: true,
+      });
+      expect(arrayBuffer).not.toHaveBeenCalled();
+      const meta = result._meta![META_KEY] as Record<string, unknown>;
+      expect(meta.blob).toBeUndefined();
+      expect(meta.omitted).toBe('too_large');
+    });
+
+    it('本文の読み取りに失敗しても生成は成功として返し、理由は unavailable', async () => {
+      respond(
+        PDF_ARRAY_BUFFER,
+        {},
+        jest.fn(() => Promise.reject(new Error('socket hang up'))),
+      );
+      const result = await handleGeneratePdfSync(input, {
+        mode: 'http',
+        embedPdfFile: true,
+      });
+      expect(result.isError).toBeUndefined();
+      expect(findText(result.content as ContentItem[])!.text).toContain(
+        'PDF出力完了',
+      );
+      const meta = result._meta![META_KEY] as Record<string, unknown>;
+      expect(meta.blob).toBeUndefined();
+      expect(meta.omitted).toBe('unavailable');
+    });
+
+    it('X-File-Mapping に名前が無ければ入力の fileName を使う', async () => {
+      mockBinaryResponse(PDF_ARRAY_BUFFER, 200, {
+        'File-URL': DEFAULT_FILE_URL,
+      });
+      const result = await handleGeneratePdfSync(
+        { ...input, content: { ...input.content, fileName: '見積書' } },
+        { mode: 'http', embedPdfFile: true },
+      );
+      expect((result._meta![META_KEY] as { name: string }).name).toBe(
+        '見積書.pdf',
+      );
+    });
+
+    it('embedPdfFile が無い HTTP 経路 (claude.ai 等) は _meta を付けず本文も読まない', async () => {
+      const { arrayBuffer } = respond(PDF_ARRAY_BUFFER);
+      const result = await handleGeneratePdfSync(input, { mode: 'http' });
+      expect(result._meta).toBeUndefined();
+      expect(arrayBuffer).not.toHaveBeenCalled();
+    });
+
+    it('stdio では embedPdfFile を渡しても _meta を付けない', async () => {
+      mockBinaryResponse();
+      const result = await handleGeneratePdfSync(input, {
+        mode: 'stdio',
+        embedPdfFile: true,
+      });
+      expect(result._meta).toBeUndefined();
+      expect(mockedFileHelper.saveTempFile).toHaveBeenCalledTimes(1);
+    });
+
+    it('生成の失敗 (504) は従来の応答のまま _meta を付けない', async () => {
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValue({
+        ok: false,
+        status: 504,
+        statusText: 'Gateway Timeout',
+        json: () => Promise.reject(new Error('not json')),
+      });
+      const result = await handleGeneratePdfSync(input, {
+        mode: 'http',
+        embedPdfFile: true,
+      });
+      expect(result.isError).toBe(true);
+      expect(result._meta).toBeUndefined();
+      expect(findText(result.content as ContentItem[])!.text).toContain(
+        'generate_pdfs_async',
+      );
+    });
+  });
+
   describe('plan / 使用量 (PRJ-3-1375)', () => {
     it('無料プランなら plan ブロックとアップグレード URL を JSON に足す', async () => {
       mockedGetAuthWorkspaceId.mockResolvedValue('ws-1');

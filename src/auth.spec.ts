@@ -209,6 +209,7 @@ describe('requestWithAuth', () => {
       await expect(requestWithAuth(fn)).rejects.toMatchObject({
         name: 'AuthRequiredError',
         retryAttempted: false,
+        retryError: { status },
       });
       expect(fn).toHaveBeenCalledTimes(2);
     },
@@ -324,7 +325,9 @@ describe('getAuthWorkspaceId', () => {
   });
 
   it('stdio モード: 保存済みトークンの workspaceId を返す', async () => {
-    mockStore.load.mockResolvedValueOnce(baseTokens({ workspaceId: 'ws-saved' }));
+    mockStore.load.mockResolvedValueOnce(
+      baseTokens({ workspaceId: 'ws-saved' }),
+    );
     const wsId = await getAuthWorkspaceId();
     expect(wsId).toEqual('ws-saved');
   });
@@ -332,7 +335,10 @@ describe('getAuthWorkspaceId', () => {
   it('stdio モード: workspaceId 未保持なら access token の JWT から復元する', async () => {
     mockStore.load.mockResolvedValueOnce(
       // 旧バージョンが保存した workspaceId 無しの TokenSet を再現
-      baseTokens({ workspaceId: undefined, accessToken: jwtWithWorkspace('ws-jwt') }),
+      baseTokens({
+        workspaceId: undefined,
+        accessToken: jwtWithWorkspace('ws-jwt'),
+      }),
     );
     const wsId = await getAuthWorkspaceId();
     expect(wsId).toEqual('ws-jwt');
@@ -340,7 +346,9 @@ describe('getAuthWorkspaceId', () => {
 
   it('stdio モード: トークン未保存なら AuthRequiredError を投げる', async () => {
     mockStore.load.mockResolvedValueOnce(null);
-    await expect(getAuthWorkspaceId()).rejects.toBeInstanceOf(AuthRequiredError);
+    await expect(getAuthWorkspaceId()).rejects.toBeInstanceOf(
+      AuthRequiredError,
+    );
   });
 });
 

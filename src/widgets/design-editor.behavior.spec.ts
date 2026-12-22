@@ -228,6 +228,229 @@ describe('design-editor widget の振る舞い', () => {
     expect(w.buttons()).toEqual(expect.arrayContaining(['適用', '破棄']));
   });
 
+  it('pages で絞って開いた要約は、適用後の読み直しでも同じ範囲で開き直す（PRJ-3-3211）', async () => {
+    const narrowed = (texts?: Record<string, string>) => {
+      const view = currentView(texts);
+      return {
+        ...view,
+        omittedPages: 3,
+        pages: (view.pages as Array<Record<string, unknown>>).map((page) => ({
+          ...page,
+          pageNumber: 4,
+        })),
+      };
+    };
+    const w = mount(
+      { toolOutput: narrowed(), toolInput: { designId: 'd1', pages: [4] } },
+      {
+        preview_design_changes: [proposalResult()],
+        apply_design_changes: [
+          {
+            structuredContent: {
+              view: 'applied',
+              designId: 'd1',
+              revision: 'rev-2',
+            },
+            content: [{ type: 'text', text: '反映しました' }],
+          },
+        ],
+        open_design_editor: [
+          { structuredContent: narrowed({ o1: '御請求書' }), content: [] },
+        ],
+      },
+    );
+    w.textareas()[0].value = '御請求書';
+    await w.click('変更をプレビュー');
+    await w.click('適用');
+    expect(w.calls[2]).toEqual([
+      'open_design_editor',
+      { designId: 'd1', pages: [4] },
+    ]);
+    // 読み直した後も 4 ページ目の欄が出る
+    expect(w.textareas()[0].value).toBe('御請求書');
+  });
+
+  const applyFlow = (
+    toolOutput: Record<string, unknown>,
+    toolInput: Record<string, unknown>,
+    reloads: CallResult[],
+  ) =>
+    mount(
+      { toolOutput, toolInput },
+      {
+        preview_design_changes: [proposalResult()],
+        apply_design_changes: [
+          {
+            structuredContent: {
+              view: 'applied',
+              designId: 'd1',
+              revision: 'rev-2',
+            },
+            content: [{ type: 'text', text: '反映しました' }],
+          },
+        ],
+        open_design_editor: reloads,
+      },
+    );
+
+  it('範囲を付けた読み直しが失敗したら（ページを消す適用のあとなど）、範囲を外して読み直す（PRJ-3-3211）', async () => {
+    const view = currentView();
+    const page5 = {
+      ...view,
+      omittedPages: 4,
+      pages: (view.pages as Array<Record<string, unknown>>).map((page) => ({
+        ...page,
+        pageNumber: 5,
+      })),
+    };
+    const w = applyFlow(page5, { designId: 'd1', pages: [5] }, [
+      {
+        isError: true,
+        content: [{ type: 'text', text: 'ページ 5 はありません' }],
+      },
+      { structuredContent: currentView({ o1: '御請求書' }), content: [] },
+    ]);
+    w.textareas()[0].value = '御請求書';
+    await w.click('変更をプレビュー');
+    await w.click('適用');
+    expect(w.calls.slice(2)).toEqual([
+      ['open_design_editor', { designId: 'd1', pages: [5] }],
+      ['open_design_editor', { designId: 'd1' }],
+    ]);
+    expect(w.text()).toContain('既定の範囲で読み直しました');
+    expect(w.textareas()[0].value).toBe('御請求書');
+  });
+
+  it('範囲付きと既定の範囲の読み直しが両方失敗したら、読み直せたとは書かない（PRJ-3-3211）', async () => {
+    const view = currentView();
+    const page5 = {
+      ...view,
+      omittedPages: 4,
+      pages: (view.pages as Array<Record<string, unknown>>).map((page) => ({
+        ...page,
+        pageNumber: 5,
+      })),
+    };
+    const w = applyFlow(page5, { designId: 'd1', pages: [5] }, [
+      {
+        isError: true,
+        content: [{ type: 'text', text: 'ページ 5 はありません' }],
+      },
+      {
+        isError: true,
+        content: [{ type: 'text', text: '一時的に失敗しました' }],
+      },
+      { structuredContent: currentView({ o1: '御請求書' }), content: [] },
+    ]);
+    w.textareas()[0].value = '御請求書';
+    await w.click('変更をプレビュー');
+    await w.click('適用');
+    expect(w.text()).toContain('一時的に失敗しました');
+    expect(w.text()).not.toContain('既定の範囲で読み直しました');
+    expect(w.buttons()).toContain('読み直す');
+    // 既定の範囲でも読めなかった（範囲が原因とは限らない）ので、範囲は残す
+    await w.click('読み直す');
+    expect(w.calls[w.calls.length - 1]).toEqual([
+      'open_design_editor',
+      { designId: 'd1', pages: [5] },
+    ]);
+  });
+
+  it('上限で omittedPages が付いただけの既定の要約は、読み直しで範囲を付けない（PRJ-3-3211）', async () => {
+    const view = currentView();
+    const capped = {
+      ...view,
+      omittedPages: 5,
+      pages: (view.pages as Array<Record<string, unknown>>).map((page) => ({
+        ...page,
+        pageNumber: 1,
+      })),
+    };
+    const w = applyFlow(capped, { designId: 'd1' }, [
+      { structuredContent: currentView({ o1: '御請求書' }), content: [] },
+    ]);
+    w.textareas()[0].value = '御請求書';
+    await w.click('変更をプレビュー');
+    await w.click('適用');
+    expect(w.calls[2]).toEqual(['open_design_editor', { designId: 'd1' }]);
+  });
+
+  it('別のテンプレートの結果が来たら、前のテンプレートの範囲を読み直しに使わない（PRJ-3-3211）', async () => {
+    const view = currentView();
+    const narrowedOther = {
+      ...view,
+      designId: 'd0',
+      omittedPages: 3,
+      pages: (view.pages as Array<Record<string, unknown>>).map((page) => ({
+        ...page,
+        pageNumber: 4,
+      })),
+    };
+    const w = mount(
+      { toolOutput: narrowedOther, toolInput: { designId: 'd0', pages: [4] } },
+      {
+        open_design_editor: [{ structuredContent: currentView(), content: [] }],
+      },
+    );
+    // 別テンプレート d1 の拒否結果（current ではない）がホストから届く
+    w.openai['toolOutput'] = {
+      view: 'rejected',
+      designId: 'd1',
+      error: { code: 'not_found', message: 'o9 がありません' },
+    };
+    w.openai['toolInput'] = { designId: 'd1' };
+    w.setGlobals();
+    await w.click('読み直す');
+    expect(w.calls[w.calls.length - 1]).toEqual([
+      'open_design_editor',
+      { designId: 'd1' },
+    ]);
+  });
+
+  it.each([
+    [
+      'objectOffset',
+      { objectOffset: 150 },
+      { designId: 'd1', pages: [2], objectOffset: 150 },
+    ],
+    [
+      'parentObjectId',
+      { parentObjectId: 'g1' },
+      { designId: 'd1', pages: [2], parentObjectId: 'g1' },
+    ],
+  ])(
+    '%s で開いた要約は、拒否のあとの読み直しでも同じ範囲で開き直す（PRJ-3-3211）',
+    async (_label, extra, expected) => {
+      const view = currentView();
+      const scoped = {
+        ...view,
+        pages: (view.pages as Array<Record<string, unknown>>).map((page) => ({
+          ...page,
+          pageNumber: 2,
+          ...extra,
+        })),
+      };
+      const w = mount(
+        {
+          toolOutput: scoped,
+          toolInput: { designId: 'd1', pages: [2], ...extra },
+        },
+        { open_design_editor: [{ structuredContent: scoped, content: [] }] },
+      );
+      w.openai['toolOutput'] = {
+        view: 'rejected',
+        designId: 'd1',
+        error: { code: 'not_found', message: 'o9 がありません' },
+      };
+      w.setGlobals();
+      await w.click('読み直す');
+      expect(w.calls[w.calls.length - 1]).toEqual([
+        'open_design_editor',
+        expected,
+      ]);
+    },
+  );
+
   it('適用に成功したら batch と executionId を消して読み直す', async () => {
     const w = await toProposal({
       apply_design_changes: [
@@ -325,6 +548,58 @@ describe('design-editor widget の振る舞い', () => {
     expect(ids).toEqual(['exec-1', 'exec-2']);
   });
 
+  // PRJ-3-3452: Claude の検証プロファイルの診断モード。書き込まずに呼ばれたことだけを返す
+  it('診断モードの適用結果（view=apply_diagnostic）は反映したと出さず、「適用」を残す', async () => {
+    const diagnostic: CallResult = {
+      isError: true,
+      structuredContent: {
+        view: 'apply_diagnostic',
+        applied: false,
+        designId: 'd1',
+      },
+      content: [
+        {
+          type: 'text',
+          text: '検証用の診断モードです。「適用」の呼び出しを受け付けましたが、テンプレートは保存していません（変更は反映されていません）。',
+        },
+      ],
+    };
+    const w = await toProposal({
+      apply_design_changes: [diagnostic, diagnostic],
+    });
+    await w.click('適用');
+    expect(w.text()).toContain('保存していません');
+    expect(w.text()).not.toContain('変更を反映しました');
+    // 読み直し（open_design_editor）はしない。変更案と「適用」はそのまま
+    expect(w.calls.map(([name]) => name)).toEqual([
+      'preview_design_changes',
+      'apply_design_changes',
+    ]);
+    expect(w.buttons()).toContain('適用');
+    // 確定した失敗なので、次の押下は新しい executionId（同じ ID で書き込み扱いにしない）
+    await w.click('適用');
+    const ids = w.calls
+      .filter(([name]) => name === 'apply_design_changes')
+      .map(([, args]) => args['executionId']);
+    expect(ids).toEqual(['exec-1', 'exec-2']);
+  });
+
+  it('適用の応答を待つ間はボタンを押せない（連打で二重に呼ばない）', async () => {
+    const pending = new Promise<CallResult>(() => undefined);
+    const w = await toProposal({
+      apply_design_changes: [pending as unknown as CallResult],
+    });
+    await w.click('適用');
+    expect(w.text()).toContain('処理中…');
+    const enabled = [...w.root.walk()].filter(
+      (e) => e.tag === 'button' && !e.disabled,
+    );
+    expect(enabled).toEqual([]);
+    expect(
+      w.calls.filter(([name]) => name === 'apply_design_changes'),
+    ).toHaveLength(1);
+  });
+
   it('破棄の後に読み直しが失敗しても「適用」を出さない', async () => {
     const w = await toProposal({
       open_design_editor: [
@@ -354,6 +629,76 @@ describe('design-editor widget の振る舞い', () => {
     expect(w.text()).toContain('変更案（まだ反映されていません）');
     expect(w.buttons()).not.toContain('適用');
     expect(w.text()).toContain('プレビューし直してください');
+  });
+
+  it('要約したページと画像のページが違うときは、画像のページ番号と注記を出す（PRJ-3-3211）', () => {
+    const preview = {
+      'reportflow/preview': { pages: [{ page: 1, pngBase64: PNG }] },
+    };
+    const view = currentView();
+    const pages = (view.pages as Array<Record<string, unknown>>).map(
+      (page) => ({
+        ...page,
+        pageNumber: 3,
+      }),
+    );
+    const w = mount({
+      toolOutput: { ...view, pages },
+      toolInput: { designId: 'd1' },
+      toolResponseMetadata: preview,
+    });
+    expect(w.text()).toContain('1 ページ目');
+    expect(w.text()).toContain(
+      '画像は 1 ページ目の見た目です（下の内容は 3 ページ目）',
+    );
+    // pages を指定しない既定の要約（1〜3 ページ目）は 1 ページ目を含むので、注記を出さない
+    const all = [1, 2, 3].map((n) => ({
+      ...(view.pages as Array<Record<string, unknown>>)[0],
+      id: `p${n}`,
+      pageNumber: n,
+    }));
+    const whole = mount({
+      toolOutput: { ...view, pages: all },
+      toolInput: { designId: 'd1' },
+      toolResponseMetadata: preview,
+    });
+    expect(whole.text()).not.toContain('画像は');
+    // 1 ページ目を要約したときは以前と同じ表示（注記もページ番号も出さない）
+    const first = (view.pages as Array<Record<string, unknown>>).map(
+      (page) => ({
+        ...page,
+        pageNumber: 1,
+      }),
+    );
+    const same = mount({
+      toolOutput: { ...view, pages: first },
+      toolInput: { designId: 'd1' },
+      toolResponseMetadata: preview,
+    });
+    expect(same.text()).not.toContain('ページ目');
+  });
+
+  it('parentObjectId で開いた要約（グループの子）は編集欄にしない（PRJ-3-3211）', () => {
+    const view = currentView();
+    const pages = (view.pages as Array<Record<string, unknown>>).map(
+      (page) => ({
+        ...page,
+        parentObjectId: 'g1',
+      }),
+    );
+    const w = mount({
+      toolOutput: { ...view, pages },
+      toolInput: { designId: 'd1' },
+    });
+    expect(w.textareas()).toHaveLength(0);
+    expect(w.text()).toContain('ここで直せるテキストはありません');
+    // ページ直下の要約なら従来どおり編集欄を出す
+    expect(
+      mount({
+        toolOutput: currentView(),
+        toolInput: { designId: 'd1' },
+      }).textareas(),
+    ).toHaveLength(1);
   });
 
   it('view=rejected は理由と operations の位置を表示する（空のテンプレートに見せない）', () => {
@@ -510,6 +855,59 @@ describe('design-editor widget の振る舞い', () => {
     expect(w.images()[0].attributes['src']).toBe(
       `data:image/png;base64,${PNG}`,
     );
+  });
+
+  // 変更案は変更するページを先に並べる（PRJ-3-3211）ので、どのページの画像かを見せる
+  it('1 ページ目以外・複数ページの画像にはページ番号を添える', () => {
+    const w = mount({
+      toolOutput: currentView(),
+      toolResponseMetadata: {
+        'reportflow/preview': {
+          pages: [
+            { page: 3, pngBase64: PNG },
+            { page: 1, pngBase64: PNG },
+          ],
+        },
+      },
+    });
+    expect(w.images()).toHaveLength(2);
+    expect(w.text()).toContain('3 ページ目');
+    expect(w.text()).toContain('1 ページ目');
+    expect(w.text().indexOf('3 ページ目')).toBeLessThan(
+      w.text().indexOf('1 ページ目'),
+    );
+  });
+
+  it('1 ページ目だけのときはページ番号を出さない（以前と同じ表示）', () => {
+    const w = mount({
+      toolOutput: currentView(),
+      toolResponseMetadata: {
+        'reportflow/preview': { pages: [{ page: 1, pngBase64: PNG }] },
+      },
+    });
+    expect(w.images()).toHaveLength(1);
+    expect(w.text()).not.toContain('ページ目');
+  });
+
+  it('変更するページの画像を画面に載せられなかったときは、その案内を出す', () => {
+    const proposal = (pagesNote?: string) =>
+      mount({
+        toolOutput: {
+          view: 'proposal',
+          designId: 'd1',
+          version: 3,
+          baseRevision: 'rev-1',
+          proposalToken: 'v1.note',
+          ...(pagesNote === undefined ? {} : { pagesNote }),
+        },
+        toolResponseMetadata: {
+          'reportflow/preview': { pages: [{ page: 1, pngBase64: PNG }] },
+        },
+      });
+    expect(
+      proposal('5 ページ目の画像はここに表示できません。').text(),
+    ).toContain('5 ページ目の画像はここに表示できません。');
+    expect(proposal().text()).not.toContain('表示できません');
   });
 
   it('base64 の文字種でない画像は出さない', () => {
@@ -753,6 +1151,48 @@ describe('中身が捨てられたツール結果（truncated）を取り直す'
     expect(w.text()).toContain('変更案（まだ反映されていません）');
     expect(w.buttons()).toEqual(expect.arrayContaining(['適用', '破棄']));
     expect(w.images()).toHaveLength(1);
+  });
+
+  it('ツール入力に pages などがあれば、同じ範囲で取り直す（PRJ-3-3211）', async () => {
+    const w = mount(
+      {
+        toolOutput: truncated,
+        toolInput: { designId: 'd1', pages: [4], objectOffset: 150 },
+      },
+      {
+        open_design_editor: [{ structuredContent: currentView(), content: [] }],
+      },
+    );
+    await flush();
+    expect(w.calls).toEqual([
+      ['open_design_editor', { designId: 'd1', pages: [4], objectOffset: 150 }],
+    ]);
+  });
+
+  it('絞った範囲を表示したあとでも、既定の範囲の結果が捨てられたら既定の範囲で取り直す（PRJ-3-3211）', async () => {
+    const view = currentView();
+    const narrowed = {
+      ...view,
+      omittedPages: 3,
+      pages: (view.pages as Array<Record<string, unknown>>).map((page) => ({
+        ...page,
+        pageNumber: 4,
+      })),
+    };
+    const w = mount(
+      { toolOutput: narrowed, toolInput: { designId: 'd1', pages: [4] } },
+      {
+        open_design_editor: [{ structuredContent: currentView(), content: [] }],
+      },
+    );
+    w.openai['toolOutput'] = truncated;
+    w.openai['toolInput'] = { designId: 'd1' };
+    w.setGlobals();
+    await flush();
+    expect(w.calls[w.calls.length - 1]).toEqual([
+      'open_design_editor',
+      { designId: 'd1' },
+    ]);
   });
 
   it('batch が無ければ open_design_editor で読み直す', async () => {
@@ -1001,5 +1441,133 @@ describe('中身が捨てられたツール結果（truncated）を取り直す'
   it('view を持つ結果は truncated が付いていても捨てられた結果として扱わない', () => {
     const w = mount({ toolOutput: { ...currentView(), truncated: true } });
     expect(w.text()).toContain('現在のテンプレート');
+  });
+});
+
+// PRJ-3-3379: 用紙の大きさは操作の batch とは別に届く。画面は操作 0 件の変更案も扱う
+describe('用紙の大きさの変更案', () => {
+  const empty = { schemaVersion: 2, operations: [] };
+  const pageSize = { widthMm: 297, heightMm: 210 };
+  const portrait = { widthPt: 595, heightPt: 842 };
+  const toolOutput = {
+    view: 'proposal',
+    designId: 'd1',
+    version: 3,
+    baseRevision: 'rev-1',
+    basePageSize: portrait,
+    proposalToken: 'v2.595x842.sig',
+  };
+  const host = {
+    toolOutput,
+    toolResponseMetadata: { 'reportflow/proposal': { batch: empty, pageSize } },
+    toolInput: { designId: 'd1', pageSize },
+  };
+  const flush = async () => {
+    await new Promise((r) => setTimeout(r, 0));
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+  };
+
+  it('変更前後の大きさと適用範囲を出し、「適用」で pageSize を渡す', async () => {
+    const w = mount(host, {
+      apply_design_changes: [
+        {
+          structuredContent: {
+            view: 'applied',
+            designId: 'd1',
+            revision: 'rev-1',
+          },
+        },
+      ],
+      open_design_editor: [{ structuredContent: currentView(), content: [] }],
+    });
+    expect(w.text()).toContain(
+      '用紙の大きさ: 210×297mm → 297×210mm（全ページに適用されます）',
+    );
+    await w.click('適用');
+    expect(w.calls[0]).toEqual([
+      'apply_design_changes',
+      expect.objectContaining({
+        batch: empty,
+        pageSize,
+        proposalToken: 'v2.595x842.sig',
+      }),
+    ]);
+    const saved = w.openai['widgetState'] as { modelContent: string };
+    expect(saved.modelContent).toContain('反映した変更:');
+    expect(saved.modelContent).toContain('用紙の大きさを 297×210mm に変更');
+    expect(w.text()).not.toContain('用紙の大きさ:');
+  });
+
+  it('_meta が届かなくても、ツール入力の pageSize だけで変更案にする', () => {
+    const w = mount({ ...host, toolResponseMetadata: undefined });
+    expect(w.buttons()).toContain('適用');
+    expect(w.text()).toContain('297×210mm');
+  });
+
+  it('破棄すると適用の呼び出しをせず、作り直しても「適用」を出さない', async () => {
+    const w = mount(host, {
+      open_design_editor: [{ structuredContent: currentView(), content: [] }],
+    });
+    await w.click('破棄');
+    expect(w.calls.map(([name]) => name)).toEqual(['open_design_editor']);
+    const again = mount({ ...host, widgetState: w.openai['widgetState'] });
+    expect(again.buttons()).not.toContain('適用');
+    // 大きさだけが違う別の変更案は、片付けた変更案と取り違えない
+    const other = { widthMm: 420, heightMm: 297 };
+    const another = mount({
+      ...host,
+      toolResponseMetadata: {
+        'reportflow/proposal': { batch: empty, pageSize: other },
+      },
+      widgetState: w.openai['widgetState'],
+    });
+    expect(another.buttons()).toContain('適用');
+  });
+
+  describe('中身が捨てられた結果', () => {
+    const truncated = {
+      toolOutput: { truncated: true },
+      toolInput: { designId: 'd1', pageSize },
+    };
+    const recovered = (basePageSize: unknown): CallResult => ({
+      structuredContent: { ...toolOutput, basePageSize },
+      _meta: { 'reportflow/proposal': { batch: empty, pageSize } },
+      content: [],
+    });
+
+    it('pageSize だけのツール入力でも変更案を取り直す（空の batch は送らない）', async () => {
+      const w = mount(truncated, {
+        preview_design_changes: [recovered(portrait)],
+      });
+      await flush();
+      expect(w.calls).toEqual([
+        ['preview_design_changes', { designId: 'd1', pageSize }],
+      ]);
+      expect(w.buttons()).toContain('適用');
+    });
+
+    it('前に取り直したときと用紙の大きさが違えば、revision が同じでも「適用」を出さない', async () => {
+      const first = mount(truncated, {
+        preview_design_changes: [recovered(portrait)],
+      });
+      await flush();
+      const widgetState = first.openai['widgetState'];
+      const changed = mount(
+        { ...truncated, widgetState },
+        {
+          preview_design_changes: [recovered({ widthPt: 842, heightPt: 1191 })],
+        },
+      );
+      await flush();
+      expect(changed.buttons()).not.toContain('適用');
+      expect(changed.text()).toContain('この変更案は古くなっています');
+
+      const same = mount(
+        { ...truncated, widgetState },
+        { preview_design_changes: [recovered(portrait)] },
+      );
+      await flush();
+      expect(same.buttons()).toContain('適用');
+    });
   });
 });

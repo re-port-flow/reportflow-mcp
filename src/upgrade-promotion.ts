@@ -21,6 +21,10 @@
  * - content-service `design.repository.service.ts` (と MCP のテストに固定された旧文言):
  *   `テンプレート数の上限（N）に達しました。プランをアップグレードするか、既存のテンプレートを削除してください。`
  *
+ * - reposts-api `design-agent-ops-quota.service.ts` (外部 AI の保存回数の月間上限。PRJ-3-3455) の最後の 1 文:
+ *   `有料プランには外部の AI からの保存回数の上限がありません。料金プラン: https://re-port-flow.com/pricing`
+ *   (1 文ごと外す。上限・回数が戻る日・エディタで編集できることは残る)
+ *
  * **上の決まった形だけを外す**。「アップグレード」「upgrade」という語を含むだけの部分は
  * 消さない。さらに、上流のエラー本文が入る箇所にだけこれをかける: server.ts は失敗の
  * 結果 (isError) に、get_generation_status は error.message / failedFiles[].message の
@@ -34,14 +38,22 @@
 const JA_UPGRADE_OR = /[^\s。、「」（）()"'{}:]*[をに]アップグレードするか、/g;
 /** 「Upgrade your plan or wait …」 → 「Wait …」 */
 const EN_UPGRADE_OR = /\bUpgrade your plan or (\p{Ll})/gu;
+/**
+ * 「有料プランには…上限がありません。料金プラン: <料金ページ>」 → 1 文ごと外す (PRJ-3-3455)。
+ * URL は料金ページの決まった形だけ (JSON の文字列の中でも `"` や後ろの文を食べない)
+ */
+const JA_PAID_PLAN_PRICING =
+  /\s?有料プランには[^。"]{0,60}上限がありません。料金プラン: https:\/\/re-port-flow\.com\/(?:en\/)?pricing/g;
 
 export const stripUpgradePromotion = (text: string): string => {
   if (
     !text.includes('アップグレードするか、') &&
-    !text.includes('Upgrade your plan or ')
+    !text.includes('Upgrade your plan or ') &&
+    !text.includes('料金プラン: ')
   )
     return text;
   return text
+    .replace(JA_PAID_PLAN_PRICING, '')
     .replace(JA_UPGRADE_OR, '')
     .replace(EN_UPGRADE_OR, (_m, c: string) => c.toUpperCase());
 };

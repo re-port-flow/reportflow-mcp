@@ -53,7 +53,8 @@ import { SERVER_INSTRUCTIONS } from '../instructions';
 // は `workspace-role.e2e.ts` が確定表と突き合わせて別に検証する。この定数を
 // 「フィルタが入ったから」と減らして通してはいけない —— 減らすと ADMIN のカタログ
 // が縮んだ事故を検出できなくなる。
-const EXPECTED_STDIO_TOOL_COUNT = 16;
+// 仕様変更 (PRJ-3-3505): 公開フォームの 3 ツールを追加して 16 → 19
+const EXPECTED_STDIO_TOOL_COUNT = 19;
 
 describe('MCP handshake (Layer A)', () => {
   let cleanup: () => Promise<void>;
