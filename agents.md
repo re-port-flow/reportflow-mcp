@@ -94,9 +94,10 @@ Measured against production on 2026-12-22 with a made-up string as the token
 
 Two consequences worth building around:
 
-- **A gallery call is not proof of a token.** What does tell you is
-  `tools/list`: if it shows only the two gallery tools, the token was not
-  accepted. A successful `list_templates` call (read-only, the cheapest
+- **A gallery call is not proof of a token.** `tools/list` is a better hint:
+  if it shows only the two gallery tools, the token was not accepted or the
+  caller's role could not be resolved (the upstream API refused it with `403`
+  or did not answer). A successful `list_templates` call (read-only, the cheapest
   workspace tool) confirms it.
 - **Not every bad token resurfaces as an HTTP `401`.** Expired and rejected
   tokens do, but a token without a workspace comes back as a `200` carrying a
@@ -260,7 +261,7 @@ routing failure that never reaches this server. `MCPClient` works.
 | `401` `invalid_token` on every `tools/call` | No `Authorization` header at all | Send `Authorization: Bearer <token>` |
 | `401` `invalid_token` with a token sent | The token has expired or the upstream API rejected it | Refresh with the `refresh_token` grant, or re-run the OAuth flow |
 | `200`, but the tool result reads *"再認証が必要です…"* (re-authentication required) | The upstream API refused the token during the call | Refresh with the `refresh_token` grant, or re-run the OAuth flow |
-| `200`, but only the two gallery tools are listed, or a call returns `Tool <name> disabled` | The token carries no workspace, or is not a Re:port Flow access token | Run the OAuth flow and send the issued access token |
+| `200`, but only the two gallery tools are listed, or a call returns `Tool <name> disabled` | The token carries no workspace or is not a Re:port Flow access token; the upstream API refused it with `403` or did not answer; or (for `disabled` on a write tool) your workspace role is read-only | Send an access token issued by the OAuth flow. If it already is one, retry later, or ask a workspace admin for an editor role |
 | `invalid_target: resource parameter mismatch (RFC 8707)` | `resource` sent to `/authorize` but not to `/token` | Send the same `resource` to both |
 | `405 Method not allowed` | `GET`/`DELETE` on `/mcp`, or a legacy SSE-only client | Use Streamable HTTP `POST` |
 | `Illegal header value b'Bearer '` (httpx) | Building the header from an unset env var | Only set `Authorization` when a token is present |
