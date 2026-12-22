@@ -80,8 +80,10 @@ workspace role, and the tool list is built from that role:
 
 - A token that has **expired**, or that the upstream API **rejects**, gets an
   HTTP `401` with the same `WWW-Authenticate` header on a `POST` — refresh it.
-  (A token revoked upstream can keep working for up to about five minutes,
-  while its resolved role is cached.)
+  (For up to about five minutes after a token is revoked upstream, while its
+  resolved role is cached, you may still get `200` instead of `401`; tool calls
+  in that window fail with the *"再認証が必要です…"* tool error listed under
+  Errors below.)
 - A value that carries **no workspace** (for example a string that is not a
   Re:port Flow access token) is treated like no token: you get `200` and only
   the public-gallery tools.
