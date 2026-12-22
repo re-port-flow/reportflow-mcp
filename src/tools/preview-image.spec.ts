@@ -16,6 +16,7 @@ import {
   PREVIEW_MAX_EDGE_PX,
   WIDGET_PREVIEW_MAX_BASE64_CHARS,
   widgetPreviewPages,
+  CLAUDE_PREVIEW_COMPACT,
 } from './preview-image';
 
 /**
@@ -371,13 +372,37 @@ describe('ワーカーでの変換', () => {
     ]);
     const decoded = jpeg.decode(Buffer.from(pages![0].pngBase64, 'base64'));
     expect([decoded.width, decoded.height]).toEqual([40, 20]);
-  });
+
+    // Claude 向けの作り直し方（PRJ-3-3452）もワーカーへ届く（落とすと 1200px のままになり、
+    // A4 1 ページが Claude の予算に収まらず画面に画像が出なくなる）
+    // 長辺が 800px を超え 1200px 以下（Claude 向けだけ縮み、既定では縮まない）。小さく保つのは、
+    // CI でワーカーの起動と変換に時間がかかるため（5 秒の既定で時間切れになった）
+    const wide = pngBase64Of(1000, 100, () => [0, 0, 0, 255]);
+    const forClaude = await runPreviewWorker(
+      [{ page: 1, pngBase64: wide }],
+      path.join(out, 'preview-image-worker.js'),
+      undefined,
+      CLAUDE_PREVIEW_COMPACT,
+    );
+    const claudeDecoded = jpeg.decode(
+      Buffer.from(forClaude![0].pngBase64, 'base64'),
+    );
+    expect([claudeDecoded.width, claudeDecoded.height]).toEqual([800, 80]);
+    const byDefault = await runPreviewWorker(
+      [{ page: 1, pngBase64: wide }],
+      path.join(out, 'preview-image-worker.js'),
+    );
+    const defaultDecoded = jpeg.decode(
+      Buffer.from(byDefault![0].pngBase64, 'base64'),
+    );
+    expect([defaultDecoded.width, defaultDecoded.height]).toEqual([1000, 100]);
+  }, 30_000);
 
   it('ワーカーの結果を使う', async () => {
     const file = workerFile(
       'ok.js',
       "const { parentPort, workerData } = require('node:worker_threads');" +
-        "parentPort.postMessage(workerData.map((p) => ({ ...p, pngBase64: 'X', mimeType: 'image/jpeg' })));",
+        "parentPort.postMessage(workerData.pages.map((p) => ({ ...p, pngBase64: 'X', mimeType: 'image/jpeg' })));",
     );
     await expect(compactPreviewPages(pages, file)).resolves.toEqual([
       { page: 1, pngBase64: 'X', mimeType: 'image/jpeg' },
@@ -401,7 +426,7 @@ describe('ワーカーでの変換', () => {
         `fs.appendFileSync(${JSON.stringify(log)}, 'start ');` +
         'setTimeout(() => {' +
         `fs.appendFileSync(${JSON.stringify(log)}, 'end ');` +
-        "parentPort.postMessage(workerData.map((p) => ({ ...p, mimeType: 'image/jpeg' })));" +
+        "parentPort.postMessage(workerData.pages.map((p) => ({ ...p, mimeType: 'image/jpeg' })));" +
         '}, 100);',
     );
     await Promise.all([
@@ -416,7 +441,7 @@ describe('ワーカーでの変換', () => {
     const ok = workerFile(
       'ok2.js',
       "const { parentPort, workerData } = require('node:worker_threads');" +
-        "parentPort.postMessage(workerData.map((p) => ({ ...p, mimeType: 'image/jpeg' })));",
+        "parentPort.postMessage(workerData.pages.map((p) => ({ ...p, mimeType: 'image/jpeg' })));",
     );
     const started = Date.now();
     const [first, second] = await Promise.all([

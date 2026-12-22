@@ -33,6 +33,16 @@ import {
  */
 export const MCP_INVOKED_EVENT = 'integration.mcp.invoked';
 
+/**
+ * 公開フォームを実行するツール（PRJ-3-3505）。呼び出しに `source: 'public_form'` を付けて、
+ * 自分のテンプレートからの生成と見分ける。URL・入力値・公開者の情報は載せない。
+ */
+const PUBLIC_FORM_TOOLS: ReadonlySet<string> = new Set([
+  'get_public_form',
+  'generate_pdf_from_public_form',
+  'list_public_form_pdfs',
+]);
+
 type ToolHandler<I, R> = (input: I) => Promise<R>;
 
 type ToolResultLike = {
@@ -91,6 +101,9 @@ export const withTelemetry = <I, R extends ToolResultLike>(
 ): ToolHandler<I, R> => {
   return async (input: I): Promise<R> => {
     const startedAt = Date.now();
+    const source: TelemetryProperties = PUBLIC_FORM_TOOLS.has(toolName)
+      ? { source: 'public_form' }
+      : {};
 
     // この呼び出しが認証に使った資格情報を受け取るスロット。ハンドラ内の auth 層
     // (`recordCredentialWorkspace`) が書き込む。
@@ -129,6 +142,7 @@ export const withTelemetry = <I, R extends ToolResultLike>(
         timestamp: Date.now(),
         properties: {
           tool: toolName,
+          ...source,
           durationMs: Date.now() - startedAt,
           success: !result.isError,
           ...(result.isError
@@ -144,6 +158,7 @@ export const withTelemetry = <I, R extends ToolResultLike>(
         timestamp: Date.now(),
         properties: {
           tool: toolName,
+          ...source,
           durationMs: Date.now() - startedAt,
           success: false,
           ...failureProperties(undefined, err, upstream),

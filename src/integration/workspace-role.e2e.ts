@@ -20,6 +20,22 @@ import {
 } from '../workspace-permission';
 import type { WorkspaceAuthorization } from '../workspace-role';
 import { DESIGN_EDITOR_TOOL_NAMES } from '../tools/design-editor-common';
+import {
+  PDF_DOWNLOAD_PROBE_REPORT_TOOL_NAME,
+  PDF_DOWNLOAD_PROBE_TOOL_NAME,
+} from '../tools/pdf-download-probe';
+import { imageHandoffProbeTool } from '../tools/image-handoff-probe';
+import { registerDesignImageTool } from '../tools/register-design-image';
+
+// 仕様変更 (PRJ-3-3210): PDF ダウンロード形式の検証ツールも ChatGPT App 経路（staging）専用
+const WIDGET_ONLY_TOOL_NAMES: readonly string[] = [
+  ...DESIGN_EDITOR_TOOL_NAMES,
+  PDF_DOWNLOAD_PROBE_TOOL_NAME,
+  PDF_DOWNLOAD_PROBE_REPORT_TOOL_NAME,
+  // 仕様変更 (PRJ-3-3371): 会話の画像の受け取りも ChatGPT App 経路専用
+  registerDesignImageTool.name,
+  imageHandoffProbeTool.name,
+];
 
 const upstream = jest.fn();
 global.fetch = upstream as unknown as typeof fetch;
@@ -43,8 +59,27 @@ const PUBLIC_STDIO_TOOLS = [
   'search_gallery_templates',
 ].sort();
 
+// 検証ツール（PRJ-3-3210）は NODE_ENV=staging か REPORTFLOW_PDF_DOWNLOAD_PROBE=1 で登録される。
+// 実行環境の変数で widget 経路のツール集合が変わらないよう、このファイルでは常に止めておく。
+// 会話の画像の受け取り（PRJ-3-3371）の 2 つも同じ。
+const STAGING_TOOL_FLAGS = [
+  'REPORTFLOW_PDF_DOWNLOAD_PROBE',
+  'REPORTFLOW_DESIGN_IMAGE_IMPORT',
+  'REPORTFLOW_IMAGE_HANDOFF_PROBE',
+] as const;
+const originalFlags = STAGING_TOOL_FLAGS.map((name) => process.env[name]);
+
 beforeEach(() => {
   jest.clearAllMocks();
+  for (const name of STAGING_TOOL_FLAGS) process.env[name] = '0';
+});
+
+afterEach(() => {
+  STAGING_TOOL_FLAGS.forEach((name, index) => {
+    const original = originalFlags[index];
+    if (original === undefined) delete process.env[name];
+    else process.env[name] = original;
+  });
 });
 
 describe('tools/list をロールでフィルタする', () => {
@@ -53,7 +88,7 @@ describe('tools/list をロールでフィルタする', () => {
   it('ADMIN (stdio) は表に載っている全ツール（widget 経路専用を除く）が見える', async () => {
     expect(await toolNames('stdio', { role: 'ADMIN' })).toEqual(
       Object.keys(TOOL_CAPABILITIES)
-        .filter((name) => !DESIGN_EDITOR_TOOL_NAMES.includes(name))
+        .filter((name) => !WIDGET_ONLY_TOOL_NAMES.includes(name))
         .sort(),
     );
   });
@@ -77,12 +112,23 @@ describe('tools/list をロールでフィルタする', () => {
     );
   });
 
-  it.each(['UNREAD', 'UNKNOWN'] as const)(
-    '%s は公開ツールだけ (ST-1 判断3)',
-    async (role) => {
-      expect(await toolNames('stdio', { role })).toEqual(PUBLIC_STDIO_TOOLS);
-    },
-  );
+  it('UNKNOWN は公開ツールだけ (ST-1 判断3)', async () => {
+    expect(await toolNames('stdio', { role: 'UNKNOWN' })).toEqual(
+      PUBLIC_STDIO_TOOLS,
+    );
+  });
+
+  // 仕様変更 (PRJ-3-3505): ログイン済みの UNREAD は公開フォームを実行できる
+  it('UNREAD は公開ツールと公開フォームの 3 ツールだけ', async () => {
+    expect(await toolNames('stdio', { role: 'UNREAD' })).toEqual(
+      [
+        ...PUBLIC_STDIO_TOOLS,
+        'generate_pdf_from_public_form',
+        'get_public_form',
+        'list_public_form_pdfs',
+      ].sort(),
+    );
+  });
 
   it('未認証 (Bearer 無し) も公開ツールだけ', async () => {
     expect(
@@ -328,15 +374,15 @@ describe('widget 有効時 (ChatGPT App 経路) でも権限集合がずれな�
   });
 });
 
-// PRJ-3-2704: ChatGPT 内のデザイン編集は有料プランだけ。無料プランでは一覧に出さず、
+// PRJ-3-2704: ChatGPT 内のデザイン編集は有効なプランだけ。有効なプランが無い WS では一覧に出さず、
 // 名前を直接指定した tools/call も SDK が handler（と上流）より前に断る（ツールを
 // 無効にしているため。プランの案内が利用者に届くのは API の 403 の経路だけ）
-describe('無料プランでは ChatGPT 内のデザイン編集ツールを出さない (PRJ-3-2704)', () => {
-  const connect = async (paidPlan: boolean) => {
+describe('有効なプランが無い WS では ChatGPT 内のデザイン編集ツールを出さない (PRJ-3-2704)', () => {
+  const connect = async (designEditPlan: boolean) => {
     const server = createMcpServer({
       mode: 'http',
       enableWidgets: true,
-      ...authorizationOptions(fixedAuthorization('ADMIN', paidPlan)),
+      ...authorizationOptions(fixedAuthorization('ADMIN', designEditPlan)),
     });
     const client = new Client(
       { name: 'e2e-plan', version: '0.0.0' },
@@ -352,38 +398,38 @@ describe('無料プランでは ChatGPT 内のデザイン編集ツールを出�
   };
 
   // 仕様変更 (PRJ-3-3145): 白紙作成の create_blank_design を足して 4 ツール
-  it('無料プランの ADMIN の一覧には編集の 4 ツールが無く、有料プランにはある', async () => {
-    const free = await connect(false);
-    const paid = await connect(true);
+  it('有効なプランが無い WS の ADMIN の一覧には編集の 4 ツールが無く、有効なプランにはある', async () => {
+    const noPlan = await connect(false);
+    const withPlan = await connect(true);
     try {
-      const freeNames = (await free.listTools()).tools.map((t) => t.name);
-      const paidNames = (await paid.listTools()).tools.map((t) => t.name);
+      const noPlanNames = (await noPlan.listTools()).tools.map((t) => t.name);
+      const planNames = (await withPlan.listTools()).tools.map((t) => t.name);
       for (const name of DESIGN_EDITOR_TOOL_NAMES) {
-        expect(freeNames).not.toContain(name);
-        expect(paidNames).toContain(name);
+        expect(noPlanNames).not.toContain(name);
+        expect(planNames).toContain(name);
       }
       // 編集以外のツールは同じ
-      expect(freeNames.sort()).toEqual(
-        paidNames.filter((n) => !DESIGN_EDITOR_TOOL_NAMES.includes(n)).sort(),
+      expect(noPlanNames.sort()).toEqual(
+        planNames.filter((n) => !DESIGN_EDITOR_TOOL_NAMES.includes(n)).sort(),
       );
     } finally {
-      await free.close();
-      await paid.close();
+      await noPlan.close();
+      await withPlan.close();
     }
   });
 
-  it('無料プランで編集ツールを直接呼ぶと拒否され、上流 fetch は 0 回', async () => {
-    const free = await connect(false);
+  it('有効なプランが無い WS で編集ツールを直接呼ぶと拒否され、上流 fetch は 0 回', async () => {
+    const noPlan = await connect(false);
     try {
       await expect(
-        free.callTool({
+        noPlan.callTool({
           name: 'open_design_editor',
           arguments: { designId: 'd1' },
         }),
       ).rejects.toThrow(/open_design_editor/);
       expect(upstream).not.toHaveBeenCalled();
     } finally {
-      await free.close();
+      await noPlan.close();
     }
   });
 });

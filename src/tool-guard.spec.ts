@@ -88,6 +88,26 @@ describe('denialMessage（原因ごとに文言を分ける）', () => {
     ).toContain('authenticate ツール');
   });
 
+  it('unauthenticated: ログインだけで使えるツールには登録の案内も添える (PRJ-3-3505)', () => {
+    const resolution = {
+      status: 'unauthenticated',
+      reason: 'no-token',
+    } as const;
+    expect(
+      denialMessage(
+        {
+          toolName: 'get_public_form',
+          requiredCapability: 'authenticated',
+          resolution,
+        },
+        'http',
+      ),
+    ).toContain('登録できます');
+    expect(denialMessage(denialFor(resolution), 'http')).not.toContain(
+      '登録できます',
+    );
+  });
+
   it('forbidden: 所属・存在を推測させない一般的な文言に留める', () => {
     const text = denialMessage(
       denialFor({ status: 'forbidden', reason: 'workspace-not-in-list' }),
@@ -129,7 +149,7 @@ describe('プランが足りないときの拒否（PRJ-3-2704）', () => {
     resolution: RoleResolution,
   ): ToolDenial => ({ toolName, requiredCapability, resolution });
 
-  it('無料プランの ADMIN が apply を呼ぶと、ロールではなくプランの文言を出す', () => {
+  it('有効なプランが無い WS の ADMIN が apply を呼ぶと、ロールではなくプランの文言を出す', () => {
     const denial = designDenial(
       'apply_design_changes',
       'workspace.design_edit.write',
@@ -137,12 +157,12 @@ describe('プランが足りないときの拒否（PRJ-3-2704）', () => {
         status: 'resolved',
         role: 'ADMIN',
         workspaceId: 'ws-1',
-        paidPlan: false,
+        designEditPlan: false,
       },
     );
     expect(isPlanDenial(denial)).toBe(true);
     const text = denialMessage(denial, 'http');
-    expect(text).toContain('現在のプランでは実行できません');
+    expect(text).not.toContain('現在のプラン');
     expect(text).toContain(PLAN_REQUIRED_MESSAGE);
     expect(text).not.toContain('現在のロール');
   });
@@ -150,9 +170,13 @@ describe('プランが足りないときの拒否（PRJ-3-2704）', () => {
   it('プランの文言は使えないことと代わりの手段だけを書き、プラン変更を促さない (PRJ-3-2957)', () => {
     // ChatGPT 経路専用のツールにだけ出る。OpenAI Plugin guidelines 5.1「must not ...
     // promote upgrades」。許されるのは今のプランで使えないことの説明まで
+    // PRJ-3-3298: FREE にも開放したので、拒否はプラン行が無い・未知のプランのときだけ。
+    // 取得の失敗ではないので、再試行を誘う「確認できない」とは書かない
     expect(PLAN_REQUIRED_MESSAGE).toContain(
-      '今のワークスペースのプランでは利用できません',
+      'このワークスペースでは ChatGPT からのデザイン編集を利用できません',
     );
+    expect(PLAN_REQUIRED_MESSAGE).not.toContain('確認できない');
+    expect(PLAN_REQUIRED_MESSAGE).not.toContain('有料プラン');
     expect(PLAN_REQUIRED_MESSAGE).toContain(
       'Re:port Flow のエディタでは編集できます',
     );
@@ -161,7 +185,7 @@ describe('プランが足りないときの拒否（PRJ-3-2704）', () => {
     );
   });
 
-  it('無料プランの READ が open を呼んでもプランの文言（READ は参照の前提を持つ）', () => {
+  it('有効なプランが無い WS の READ が open を呼んでもプランの文言（READ は参照の前提を持つ）', () => {
     const denial = designDenial(
       'open_design_editor',
       'workspace.design_edit.read',
@@ -174,8 +198,8 @@ describe('プランが足りないときの拒否（PRJ-3-2704）', () => {
     expect(isPlanDenial(denial)).toBe(true);
   });
 
-  it('READ が apply を呼ぶのはロールの不足（有料プランでも無料プランでも）', () => {
-    for (const paidPlan of [true, false]) {
+  it('READ が apply を呼ぶのはロールの不足（プランによらず）', () => {
+    for (const designEditPlan of [true, false]) {
       const denial = designDenial(
         'apply_design_changes',
         'workspace.design_edit.write',
@@ -183,7 +207,7 @@ describe('プランが足りないときの拒否（PRJ-3-2704）', () => {
           status: 'resolved',
           role: 'READ',
           workspaceId: 'ws-1',
-          paidPlan,
+          designEditPlan,
         },
       );
       expect(isPlanDenial(denial)).toBe(false);
@@ -201,7 +225,7 @@ describe('プランが足りないときの拒否（PRJ-3-2704）', () => {
         status: 'resolved',
         role: 'WRITE',
         workspaceId: 'ws-1',
-        paidPlan: false,
+        designEditPlan: false,
       }),
     );
     expect(events[0].properties).toMatchObject({ reason: 'plan-required' });

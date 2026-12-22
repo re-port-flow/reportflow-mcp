@@ -85,6 +85,8 @@ export const MCP_APP_BRIDGE_JS = `
       toolOutput: null,
       toolInput: null,
       toolResponseMetadata: null,
+      hostCapabilities: null,
+      hostInfo: null,
       subscribe: function () {},
       diagnostics: function () {
         return 'init=' + diag.init + ' / ' + (diag.events.length ? diag.events.join(' → ') : 'メッセージ受信なし');
@@ -190,6 +192,11 @@ export const MCP_APP_BRIDGE_JS = `
     }, 0).then(function (result) {
       diag.init = 'ok';
       bridge.initialized = true;
+      // ホストが申告した機能（ui/download-file の可否は downloadFile の有無。PRJ-3-3210）
+      bridge.hostCapabilities = result && result.hostCapabilities && typeof result.hostCapabilities === 'object'
+        ? result.hostCapabilities : null;
+      bridge.hostInfo = result && result.hostInfo && typeof result.hostInfo === 'object'
+        ? result.hostInfo : null;
       send({ jsonrpc: '2.0', method: 'ui/notifications/initialized' });
       reportSize();
       // 初期化の後でだけ出すボタン（全画面など）を描き直させる
@@ -257,6 +264,13 @@ export const MCP_APP_BRIDGE_JS = `
     bridge.updateModelContext = function (params) {
       return whenReady().then(function () {
         return request('ui/update-model-context', params, ${MCP_APP_INITIALIZE_TIMEOUT_MS});
+      });
+    };
+    // ホストにファイルの保存を頼む（MCP Apps の ui/download-file。contents は
+    // EmbeddedResource か ResourceLink の配列。PRJ-3-3210）
+    bridge.downloadFile = function (contents) {
+      return whenReady().then(function () {
+        return request('ui/download-file', { contents: contents });
       });
     };
     bridge.subscribe = function (fn) { listeners.push(fn); };

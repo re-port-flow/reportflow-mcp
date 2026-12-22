@@ -1,6 +1,10 @@
 import express, { NextFunction, Request, Response } from 'express';
 import cors from 'cors';
-import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
+import {
+  ipKeyGenerator,
+  rateLimit,
+  type RateLimitInfo,
+} from 'express-rate-limit';
 import { isIP } from 'net';
 import { createHash, randomUUID } from 'crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -21,6 +25,19 @@ import {
   REPORTFLOW_CONNECTING_IP_HEADER,
   TRUST_CONNECTING_IP_HEADERS,
 } from './client-ip.js';
+import {
+  isPdfDownloadProbeEnabled,
+  probeFileNameFromPath,
+  PDF_DOWNLOAD_PROBE_HTTP_PREFIX,
+  probeAsciiFallbackName,
+  probePdfFor,
+  parseProbePaddingKb,
+  recordProbeFetch,
+  PDF_DOWNLOAD_PROBE_MAX_CONCURRENT_PADDED,
+  PDF_DOWNLOAD_PROBE_PADDED_SEND_TIMEOUT_MS,
+  PDF_DOWNLOAD_PROBE_IP_RATE_LIMIT_PER_MINUTE,
+  type PdfDownloadProbeFileName,
+} from './tools/pdf-download-probe.js';
 import {
   buildProtectedResourceMetadata,
   MCP_RESOURCE_URL,
@@ -50,6 +67,7 @@ import {
 } from './workspace-permission.js';
 import { DESIGNS_RESOURCE_URI } from './resources/designs.js';
 import {
+  isRejectedTokenResolution,
   resolveWorkspaceAuthorization,
   type ResolveOptions,
   type WorkspaceAuthorization,
@@ -60,7 +78,79 @@ import {
   FAVICON_SVG,
   FAVICON_SVG_CONTENT_TYPE,
 } from './favicon.js';
-import { widgetsEnabledForHttpRequest } from './widget-publication.js';
+import {
+  decideClaudeEditorProfile,
+  isChatgptAccessToken,
+  oauthClientKind,
+  type ClaudeEditorProfileDecision,
+  widgetsEnabledForHttpRequest,
+} from './widget-publication.js';
+
+/**
+ * Claude 検証プロファイルの判定を staging のログに残す（PRJ-3-3452）。
+ *
+ * 検証の担当者が、接続した Claude の OAuth クライアント ID を許可リストに入れる値として
+ * 確かめ、カタログが出なかった理由（WS・クライアントのどちらで落ちたか）を切り分けるため。
+ * HTTP はステートレスなので、判定は**MCP リクエストごと**に走り、ログもリクエストごとに
+ * 1 行出る。量を抑えるため、出すのは機能を有効にした staging で、許可済み WS の受理済み
+ * トークン（ChatGPT 以外）のリクエストだけ（有効になった・クライアントが許可外）。
+ * 未認証・ChatGPT・許可外 WS のリクエストでは出さない（許可外 WS には照合する値も無い）。
+ * クライアント ID は公開識別子。トークン・WS ID は出さない。
+ */
+const SILENT_CLAUDE_EDITOR_REASONS: ReadonlySet<string> = new Set([
+  'not_staging',
+  'flag_off',
+  'chatgpt_route',
+  'not_accepted',
+  'workspace_not_allowed',
+]);
+
+/**
+ * Bearer 付きのリクエストでワークスペースのロールを確定できなかったときの 1 行ログ。
+ *
+ * ロールを確定できないと `tools/list` は公開ツールだけになるが、理由
+ * (`resolution.status` / `reason`) はこれまでどこにも残らず、「認証済みなのに
+ * 公開ツールしか見えない」ときに、トークンの claim 不足・ワークスペース外・上流障害の
+ * どれかを切り分けられなかった。
+ *
+ * - 載せるのは status と reason だけ。トークン、workspace_id (署名検証前の claim)、
+ *   個人情報は載せない。
+ * - Bearer が無いリクエスト (`no-bearer`) は未認証の一覧取得として正常なので出さない。
+ * - 期限切れ・上流 401 は 401 を返す経路 (PRJ-3-3360) で factory まで来ない。
+ */
+export const logUnresolvedWorkspaceRole = (
+  resolution: WorkspaceAuthorization['resolution'],
+  hasBearer: boolean,
+): void => {
+  if (!hasBearer || resolution.status === 'resolved') return;
+  console.log(
+    JSON.stringify({
+      event: 'workspace_role_unresolved',
+      status: resolution.status,
+      reason: resolution.reason,
+    }),
+  );
+};
+
+const logClaudeEditorDecision = (
+  decision: ClaudeEditorProfileDecision,
+): void => {
+  if (!decision.enabled && SILENT_CLAUDE_EDITOR_REASONS.has(decision.reason)) {
+    return;
+  }
+  console.log(
+    JSON.stringify({
+      event: 'claude_editor_profile',
+      enabled: decision.enabled,
+      ...(decision.enabled
+        ? { apply: decision.profile.apply }
+        : { reason: decision.reason }),
+      ...(decision.clientId !== undefined
+        ? { clientId: decision.clientId }
+        : {}),
+    }),
+  );
+};
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const pkg = require('../package.json') as { name: string; version: string };
@@ -236,10 +326,25 @@ const respondForbidden = (res: Response, message: string): void => {
 
 const PROTECTED_METHODS = new Set(['tools/call', 'prompts/get']);
 
+/** 接続 URL (`/mcp`) の Protected Resource Metadata のパス (RFC 9728 §3.1)。 */
+const MCP_PRM_PATH = '/.well-known/oauth-protected-resource/mcp';
+/** ルートを resource とする PRM のパス。 */
+const ROOT_PRM_PATH = '/.well-known/oauth-protected-resource';
+
 // `scope=` は要求すべき scope をクライアントへ伝える (RFC 6750 §3 / PRJ-3-2694)。
 // 無いと ChatGPT は OIDC の scope だけで認可を取り直し、同じ 401 を繰り返す。
-const wwwAuthenticateHeader = (): string =>
-  `Bearer realm="reportflow-mcp", resource_metadata="${MCP_RESOURCE_URL}/.well-known/oauth-protected-resource", ${SCOPE_CHALLENGE_PARAM}`;
+//
+// `resource_metadata` は、要求された URL に対応する PRM を指す (PRJ-3-3484)。
+// RFC 9728 §3.3 と Claude のコネクタ要件は「PRM の `resource` が接続 URL と完全一致」。
+// `/mcp` はパス付きの PRM、ルート `/` に接続する既存クライアントと `/a2a` は従来どおり
+// パス無しの PRM (`resource` = ルート) を指す。
+const wwwAuthenticateHeader = (requestPath: string): string => {
+  // Express の経路照合と同じく、大文字小文字と末尾スラッシュの違いを無視する
+  const prmPath = /^\/mcp\/?$/i.test(requestPath)
+    ? MCP_PRM_PATH
+    : ROOT_PRM_PATH;
+  return `Bearer realm="reportflow-mcp", resource_metadata="${MCP_RESOURCE_URL}${prmPath}", ${SCOPE_CHALLENGE_PARAM}`;
+};
 
 const respondUnauthorized = (
   res: Response,
@@ -248,7 +353,7 @@ const respondUnauthorized = (
 ): void => {
   res
     .status(401)
-    .set('WWW-Authenticate', wwwAuthenticateHeader())
+    .set('WWW-Authenticate', wwwAuthenticateHeader(res.req.path))
     .json({ error: errorCode, error_description: description });
 };
 
@@ -313,6 +418,11 @@ export type BuildHttpAppOptions = {
    * `TRUST_CONNECTING_IP_HEADERS=1` のときだけ使う。それ以外は `req.ip`。
    */
   trustConnectingIpHeaders?: boolean;
+  /**
+   * PDF ダウンロード検証の詰め物つき応答を送り終えるまでの期限 (ms)。未指定時は
+   * PDF_DOWNLOAD_PROBE_PADDED_SEND_TIMEOUT_MS。テストが期限切れを短い時間で確かめるための差し替え口。
+   */
+  probePaddedSendTimeoutMs?: number;
 };
 
 /** `/` と `/mcp` が共有する窓。プロセス内メモリなのでインスタンスをまたがない。 */
@@ -603,6 +713,129 @@ export const buildHttpApp = (
     res.json({ status: 'ok' });
   });
 
+  // PDF ダウンロード形式の検証用ダミー PDF（PRJ-3-3210。staging だけ）。
+  // resource_link・MCP Files 拡張の取得先として、ホストがこの URL を GET できるかを見る。
+  // 中身は固定のダミー（ワークスペースのデータを含まない）なので認証を求めない。
+  if (isPdfDownloadProbeEnabled()) {
+    // 送り終わっていない詰め物つきの応答の数（同時に返す数を制限する）
+    let probePaddedInFlight = 0;
+    // 確かめ済みの取得先（最初のミドルウェアが res.locals.probe に置く）
+    type ProbeTarget = { name: PdfDownloadProbeFileName; paddingKb: number };
+    // ホストがどこから取りに来たかを残す（UA と Origin だけ）。
+    // app.get は HEAD にも当たるので、本文を取りに来た GET と区別できるよう method も残す。
+    // サーバーのログを読めない環境でも確かめられるよう、メモリにも記録する（variant=fetch_log で返す）。
+    // 断った取得（503・429）も「取りに来た」記録として残す（取りに来ていないのと区別するため）
+    const recordProbeRequest = (
+      req: Request,
+      name: PdfDownloadProbeFileName,
+      paddingKb: number,
+      status: number,
+    ): void => {
+      const fetchEvent = {
+        at: new Date().toISOString(),
+        method: req.method,
+        name,
+        paddingKb,
+        status,
+        userAgent: String(req.get('user-agent') ?? '').slice(0, 160),
+        origin: String(req.get('origin') ?? '').slice(0, 120),
+      };
+      recordProbeFetch(fetchEvent);
+      console.log(
+        JSON.stringify({ event: 'pdf_download_probe_fetched', ...fetchEvent }),
+      );
+    };
+    // 認証の無いルートなので、IP ごとの回数にも上限をかける（検証で人が取りに行く程度は通す）
+    const probeIpRateLimit = rateLimit({
+      windowMs: 60_000,
+      limit: PDF_DOWNLOAD_PROBE_IP_RATE_LIMIT_PER_MINUTE,
+      legacyHeaders: false,
+      standardHeaders: 'draft-8',
+      passOnStoreError: true,
+      keyGenerator: mcpIpRateLimitKey(
+        options.trustConnectingIpHeaders ??
+          process.env[TRUST_CONNECTING_IP_HEADERS] === '1',
+      ),
+      handler: (req, res, _next, limitOptions) => {
+        const { name, paddingKb } = res.locals.probe as ProbeTarget;
+        // 記録するのは窓ごとに最初の 1 件だけ（上限を超えた連続の取得で、ログと直近 50 件の記録を
+        // 埋めさせない。取りに来ていないのと区別するには 1 件あれば足りる）
+        const info = (req as Request & { rateLimit?: RateLimitInfo }).rateLimit;
+        const firstOverLimit =
+          info !== undefined && info.used === info.limit + 1;
+        if (firstOverLimit) {
+          recordProbeRequest(req, name, paddingKb, limitOptions.statusCode);
+        }
+        res.status(limitOptions.statusCode).json({ error: 'rate_limited' });
+      },
+    });
+    app.get(
+      `${PDF_DOWNLOAD_PROBE_HTTP_PREFIX}:name`,
+      // 名前と ?kb= を先に確かめる。不正な取得（404 / 400）は回数に数えないので、
+      // 上限を超えた最初の 1 件は必ず正しい取得になり、429 の記録が抜けない
+      (req: Request, res: Response, next: NextFunction) => {
+        const name = probeFileNameFromPath(String(req.params.name ?? ''));
+        if (name === null) {
+          res.status(404).json({ error: 'not_found' });
+          return;
+        }
+        const paddingKb = parseProbePaddingKb(req.query.kb);
+        if (paddingKb === null) {
+          res.status(400).json({ error: 'invalid_kb' });
+          return;
+        }
+        res.locals.probe = { name, paddingKb } satisfies ProbeTarget;
+        next();
+      },
+      probeIpRateLimit,
+      (req: Request, res: Response) => {
+        const { name, paddingKb } = res.locals.probe as ProbeTarget;
+        const padded = paddingKb > 0;
+        const busy =
+          padded &&
+          probePaddedInFlight >= PDF_DOWNLOAD_PROBE_MAX_CONCURRENT_PADDED;
+        recordProbeRequest(req, name, paddingKb, busy ? 503 : 200);
+        if (busy) {
+          res.status(503).set('Retry-After', '5').json({ error: 'busy' });
+          return;
+        }
+        if (padded) {
+          probePaddedInFlight += 1;
+          // 本文を読まずに接続を保つクライアントが枠を持ち続けないよう、期限を過ぎたら切る
+          // （切ると close が来て枠が戻る）
+          const sendDeadline = setTimeout(() => {
+            // 期限で切ったことを残す（ホストが大きさで断ったのと見分けるため。応答は 200 で送り始めている）
+            recordProbeRequest(req, name, paddingKb, 504);
+            res.destroy();
+          }, options.probePaddedSendTimeoutMs ?? PDF_DOWNLOAD_PROBE_PADDED_SEND_TIMEOUT_MS);
+          sendDeadline.unref();
+          // 送り終わり・切断・期限切れのどれでも 1 回だけ戻す
+          let released = false;
+          res.on('close', () => {
+            clearTimeout(sendDeadline);
+            if (released) return;
+            released = true;
+            probePaddedInFlight -= 1;
+          });
+        }
+        const pdf = probePdfFor(name, paddingKb);
+        res
+          .status(200)
+          .set('Content-Type', 'application/pdf')
+          .set(
+            'Content-Disposition',
+            `attachment; filename="${probeAsciiFallbackName(name)}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+          )
+          .set('Cache-Control', 'no-store')
+          .set('Access-Control-Allow-Origin', '*')
+          .set('Content-Length', String(pdf.length));
+        // res.send は本文全体から ETag を計算する（20MB でも毎回）ので使わない。HEAD は本文を送らない
+        if (req.method === 'HEAD') res.end();
+        else res.end(pdf);
+      },
+    );
+  }
+
   // サービス favicon (mcp.re-port-flow.com)。ブラウザが自動取得する /favicon.ico と
   // モダンブラウザ向けの /favicon.svg を、同梱したブランドアセットから配信する。
   const FAVICON_MAX_AGE_SEC = 86400; // 1 day
@@ -631,14 +864,11 @@ export const buildHttpApp = (
   );
   // RFC 9728 §3.3 requires `resource` to exactly identify the resource whose
   // path was used to derive this metadata URL.
-  app.get(
-    '/.well-known/oauth-protected-resource/mcp',
-    (_req: Request, res: Response) => {
-      res
-        .set('Cache-Control', 'no-cache')
-        .json(buildProtectedResourceMetadata(`${MCP_RESOURCE_URL}/mcp`));
-    },
-  );
+  app.get(MCP_PRM_PATH, (_req: Request, res: Response) => {
+    res
+      .set('Cache-Control', 'no-cache')
+      .json(buildProtectedResourceMetadata(`${MCP_RESOURCE_URL}/mcp`));
+  });
 
   // MCP はクロール対象の Web サイトではないため、robots.txt を配信して
   // エンドポイントや OAuth URL のインデックス登録を避ける。
@@ -709,6 +939,12 @@ export const buildHttpApp = (
         grant_types_supported: ['authorization_code', 'refresh_token'],
         code_challenge_methods_supported: ['S256'],
         token_endpoint_auth_methods_supported: ['none'],
+        // client_id に https の URL (Client ID Metadata Document) を使えることを示す
+        // (PRJ-3-3487)。Claude はこの値と上の `none` が揃うと DCR の代わりに CIMD を
+        // 選び、接続のたびにクライアントを登録しなくなる。ChatGPT も CIMD を優先する
+        // （DCR を選ぶこともできる）。URL の解決と検証は上流の
+        // reposts-api が行う。DCR だけのクライアントのため registration_endpoint も残す。
+        client_id_metadata_document_supported: true,
       });
     },
   );
@@ -959,7 +1195,8 @@ export const buildHttpApp = (
   // でのみ公開する。経路は次のどちらか (PRJ-3-2947)。
   // - 従来どおり接続 URL の `?widgets=1`（ステートレスなので全 POST に同じクエリが乗る）
   // - クエリ無しの固定 URL で、上流が受理した Bearer が ChatGPT 宛て（client_id が
-  //   chatgpt-app、または client_platform が chatgpt。PRJ-3-2950: 既存プラグインの DCR 接続）
+  //   chatgpt-app、または client_platform が chatgpt。ChatGPT の DCR 接続と CIMD 接続。
+  //   PRJ-3-2950 / PRJ-3-3486）
   // client_id / client_platform はカタログ選択だけに使う。claude.ai 等は通常 URL + 別 client のまま。
   const mcpHandler = createMcpHandler(
     async (ctx) => {
@@ -969,6 +1206,13 @@ export const buildHttpApp = (
       // URL のクエリだけで決め、他のクライアントには出さない。
       const enableSlackBlocks =
         requestUrl != null && requestUrl.searchParams.get('slack') === '1';
+      // 外部の AI サービスのディレクトリ (Meta Muse・Grok・Cursor 等) へ掲載を申請する
+      // 接続 URL は `?directory=1` 付きにする (PRJ-3-3342)。掲載先の規約に合わせて、
+      // 依頼の前の声かけとアップグレードの案内を外す。DCR のクライアントは接続ごとに
+      // client_id が変わるので、申請時にこちらが登録する URL で見分ける。
+      // 外すだけの設定なので、クエリを付けられても勧誘が消えるだけで権限は変わらない。
+      const omitUpgradePromotion =
+        requestUrl != null && requestUrl.searchParams.get('directory') === '1';
       // ワークスペース権限をリクエスト単位で解決する (PRJ-3-1584 / ST-3)。
       //
       // factory は `runWithHttpAuth` の AsyncLocalStorage スコープの内側で
@@ -982,6 +1226,10 @@ export const buildHttpApp = (
       // 見える (ST-1 判断3)。解決結果は 5 分キャッシュされるため、
       // 1 セッション中に上流へ大量の問い合わせが飛ぶことはない。
       const authorization = await resolveForRequest();
+      logUnresolvedWorkspaceRole(
+        authorization.resolution,
+        getHttpAuthContext() !== undefined,
+      );
       // client_id / client_platform は、上流が同じ Bearer を受理したときだけ読む。受理前の
       // claim（不正署名・期限切れ・未認証）では widget を開かない。
       const enableWidgets = widgetsEnabledForHttpRequest({
@@ -989,10 +1237,37 @@ export const buildHttpApp = (
         upstreamAccepted: authorization.resolution.status === 'resolved',
         accessToken: getHttpAuthContext()?.accessToken,
       });
+      // Claude の検証プロファイル（PRJ-3-3452）。staging・既定無効・許可した WS と
+      // OAuth クライアントの組み合わせだけ。条件は widget-publication.ts。
+      const claudeEditor = decideClaudeEditorProfile({
+        env: process.env,
+        chatgptWidgetsEnabled: enableWidgets,
+        upstreamAccepted: authorization.resolution.status === 'resolved',
+        workspaceId:
+          authorization.resolution.status === 'resolved'
+            ? authorization.resolution.workspaceId
+            : undefined,
+        accessToken: getHttpAuthContext()?.accessToken,
+      });
+      logClaudeEditorDecision(claudeEditor);
+      const acceptedToken =
+        authorization.resolution.status === 'resolved'
+          ? getHttpAuthContext()?.accessToken
+          : undefined;
       return createMcpServer({
         mode: 'http',
         enableWidgets,
+        // ChatGPT 経路の URL（`?widgets=1`）に ChatGPT 宛てでないトークンで来た接続（Claude など）
+        // では、編集ツールの結果を Claude が UI を描画できる大きさに抑える（PRJ-3-3452）。
+        // トークンは上流が受理したものだけ読む（widgetsEnabledForHttpRequest と同じ）
+        chatgptClient:
+          acceptedToken !== undefined && isChatgptAccessToken(acceptedToken),
+        // 大きさのログに載せるクライアントの大まかな種類（識別子は載せない）
+        oauthClientKind:
+          acceptedToken === undefined ? 'none' : oauthClientKind(acceptedToken),
+        claudeEditor: claudeEditor.enabled ? claudeEditor.profile : undefined,
         enableSlackBlocks,
+        omitUpgradePromotion,
         capabilities: authorization.capabilities,
         resolveAuthorization: resolveForRequest,
       });
@@ -1044,8 +1319,9 @@ export const buildHttpApp = (
       body: JSON.stringify(body),
     });
     // 上流がトークンを拒否した (期限切れ・失効・不正) 場合は 401 にする。
-    // MCP 経路は Bearer の有無しか見ず、拒否されたトークンは公開ツールだけの
-    // 一覧へ落ちるので、そのまま流すと「ツールが無い」FAILED になり、A2A
+    // A2A は handleMcp を通らない (mcpHandler.fetch を直接呼ぶ) ので、handleMcp の
+    // 401 (PRJ-3-3360) は効かない。拒否されたトークンは公開ツールだけの一覧へ
+    // 落ちるので、そのまま流すと「ツールが無い」FAILED になり、A2A
     // クライアントがトークンを更新するきっかけ (WWW-Authenticate) を失う。
     // 解決結果は 5 分キャッシュされ、直後の factory 呼び出しでも再利用される。
     // ここでの解決・引き直し・factory は同じリクエストの解決結果を使い回す。
@@ -1169,6 +1445,27 @@ export const buildHttpApp = (
     // express.json() がパース済みの body を第3引数で渡す (adapter は stream を再読しない)。
     // Bearer トークンは従来どおり AsyncLocalStorage で tools 層へ伝搬する。
     const handle = async (): Promise<void> => {
+      if (token && req.method === 'POST') {
+        // Bearer が付いていて、そのトークンが期限切れ・上流で拒否と分かったら
+        // 401 + WWW-Authenticate を返す (PRJ-3-3360。MCP 認可仕様: 無効・期限切れの
+        // トークンには 401)。以前は公開ツールだけの一覧で 200 を返していたため、
+        // クライアントがトークンを更新するきっかけを得られず、期限切れのまま要求を
+        // 続けていた (claude.ai のコネクタで 1 日 2 万件)。A2A は既に同じ扱い
+        // (`callToolViaMcp`)。Bearer が無い要求は従来どおり公開ツールで応答する。
+        // 解決結果は同じリクエストの factory でも使い回す。factory は通知だけの POST でも
+        // 解決する (実測: 通知では事前の確認を外した版でも resolver が 1 回呼ばれた) ので、
+        // POST では上流への問い合わせは増えない (回数は「通知だけの POST でも解決は 1 回」で固定)。
+        // GET (SSE) / DELETE は SDK が 405 を返すだけなので、ここで解決して上流を叩く
+        // 理由が無い (POST に限る)。
+        const current = await resolveForRequest();
+        if (isRejectedTokenResolution(current.resolution)) {
+          respondUnauthorized(
+            res,
+            'アクセストークンが期限切れか無効です。トークンを更新してください',
+          );
+          return;
+        }
+      }
       if (token) {
         await refreshRoleForCalls(
           normalized.body ?? req.body,

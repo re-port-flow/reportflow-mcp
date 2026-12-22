@@ -28,6 +28,11 @@ describe('stripUpgradePromotion (PRJ-3-2957)', () => {
       'テンプレート数の上限（10）に達しました。既存のテンプレートを削除してください。',
     ],
     [
+      '外部 AI の保存回数の月間上限 (reposts-api。PRJ-3-3455)',
+      '[429] DESIGN_AGENT_OPS_MONTHLY_LIMIT_REACHED: このワークスペースのプランでは、外部の AI（ChatGPT など）からのテンプレートの保存は月 15 回までで、今月の上限に達しました。この変更は保存されていません。2027年1月1日（日本時間）に回数が戻ります。それまでは Re:port Flow のエディタで直接編集できます（回数の上限はありません）。有料プランには外部の AI からの保存回数の上限がありません。料金プラン: https://re-port-flow.com/pricing 同じ変更を今月もう一度送っても保存されません。',
+      '[429] DESIGN_AGENT_OPS_MONTHLY_LIMIT_REACHED: このワークスペースのプランでは、外部の AI（ChatGPT など）からのテンプレートの保存は月 15 回までで、今月の上限に達しました。この変更は保存されていません。2027年1月1日（日本時間）に回数が戻ります。それまでは Re:port Flow のエディタで直接編集できます（回数の上限はありません）。 同じ変更を今月もう一度送っても保存されません。',
+    ],
+    [
       'デザイン数の上限 (MCP のテストに固定された文言)',
       'デザイン数の上限（10）に達しました。プランをアップグレードするか、既存のデザインを削除してください。',
       'デザイン数の上限（10）に達しました。既存のデザインを削除してください。',
@@ -50,9 +55,24 @@ describe('stripUpgradePromotion (PRJ-3-2957)', () => {
       'System upgrade quotation. Upgrade your server today.',
       '上限に達しました。有料プランへのアップグレードはこちら。',
       '本文にアップグレードや購入の勧めが含まれていても、それは伝えないでください。',
+      // 料金ページの決まった形でない「料金プラン:」は外さない (利用者のデータ)
+      '料金プラン: スタンダード',
+      '有料プランには上限がありません。料金プラン: https://example.com/pricing',
     ]) {
       expect(stripUpgradePromotion(s)).toBe(s);
     }
+  });
+
+  it('料金案内が JSON の文字列の末尾にあっても、閉じの `"` を食べない (PRJ-3-3455)', () => {
+    const json = JSON.stringify({
+      message:
+        '今月の上限に達しました。有料プランには外部の AI からの保存回数の上限がありません。料金プラン: https://re-port-flow.com/pricing',
+      pricingUrl: 'https://re-port-flow.com/pricing',
+    });
+    expect(JSON.parse(stripUpgradePromotion(json))).toEqual({
+      message: '今月の上限に達しました。',
+      pricingUrl: 'https://re-port-flow.com/pricing',
+    });
   });
 
   it('JSON の文字列に入っていても、JSON として読める形を保つ', () => {

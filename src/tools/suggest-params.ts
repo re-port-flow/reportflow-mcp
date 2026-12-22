@@ -9,7 +9,7 @@ import {
 export const suggestParamsTool = {
   name: 'suggest_params',
   description:
-    '自然文の要件と designId から、クライアント AI（Sampling）で generate_pdf_sync 用の params JSON を下書きします。【Sampling 必須】claude.ai 等の Sampling 非対応クライアントでは自動生成できず、その場合はパラメータスキーマをそのまま返すので手動で params を埋めてください。パラメータ構造の確認だけが目的なら get_design_parameters を使ってください。サーバー側 API キー不要。生成された params は必ずユーザー承認のうえ generate_pdf_sync に渡してください。',
+    '自然文の要件と designId から、クライアント AI（Sampling）で generate_pdf_sync 用の params JSON を下書きします。【Sampling 必須】claude.ai 等の Sampling 非対応クライアントでは自動生成できず、その場合はパラメータスキーマをそのまま返します。パラメータ構造の確認だけなら get_design_parameters でできます。サーバー側 API キー不要。返す params は下書きで、内容の正しさは保証されません。PDF は出力しません。',
 };
 
 export type SuggestParamsInput = {

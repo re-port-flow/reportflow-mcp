@@ -23,7 +23,11 @@ import {
 } from '@modelcontextprotocol/client';
 import { buildHttpApp } from './http-server';
 import { fixedAuthorization } from './integration/helpers/createTestClient';
-import { SERVER_INSTRUCTIONS } from './instructions';
+import {
+  DIRECTORY_SERVER_INSTRUCTIONS,
+  SERVER_INSTRUCTIONS,
+} from './instructions';
+import { TEMPLATE_LIST_WIDGET_URI } from './widgets/template-list';
 
 const MODERN_PROTOCOL_VERSION = '2026-07-28';
 
@@ -359,6 +363,34 @@ describe('http-server (2026-07-28 modern era)', () => {
       expect(result.instructions).toBe(SERVER_INSTRUCTIONS);
     });
 
+    // PRJ-3-3342: 外部ディレクトリへ申請する接続 URL は `?directory=1` 付き。
+    // 勧誘を外した instructions を返し、ほかのクエリ値では従来どおり。
+    it.each([
+      ['/mcp?directory=1', DIRECTORY_SERVER_INSTRUCTIONS],
+      ['/mcp?directory=0', SERVER_INSTRUCTIONS],
+      ['/mcp?directory=true', SERVER_INSTRUCTIONS],
+    ] as const)(
+      '%s: server/discover の instructions',
+      async (path, expected) => {
+        const res = await request(app)
+          .post(path)
+          .set('Accept', 'application/json, text/event-stream')
+          .set('MCP-Protocol-Version', MODERN_PROTOCOL_VERSION)
+          .set('Mcp-Method', 'server/discover')
+          .send({
+            jsonrpc: '2.0',
+            id: 42,
+            method: 'server/discover',
+            params: { _meta: modernMeta() },
+          });
+
+        const msg = parseJsonRpc(res);
+        expect(msg.error).toBeUndefined();
+        const result = msg.result as { instructions?: string };
+        expect(result.instructions).toBe(expected);
+      },
+    );
+
     it('ルート / でも server/discover が /mcp と同様に応答する (Smithery/Glama 対策の維持)', async () => {
       const res = await request(app)
         .post('/')
@@ -585,7 +617,7 @@ describe('http-server (2026-07-28 modern era)', () => {
           | { _meta?: Record<string, unknown> }
           | undefined;
         expect(search?._meta?.['openai/outputTemplate']).toBe(
-          'ui://widget/template-list.html',
+          TEMPLATE_LIST_WIDGET_URI,
         );
       } finally {
         await client.close();
@@ -623,6 +655,27 @@ describe('http-server (2026-07-28 modern era)', () => {
         }
       },
     );
+
+    it('?directory=1 付き接続では ChatGPT 専用の widget を出さない (別の設定)', async () => {
+      const client = new Client(
+        { name: 'directory-test-client', version: '0.0.0' },
+        { versionNegotiation: { mode: { pin: MODERN_PROTOCOL_VERSION } } },
+      );
+      const transport = new StreamableHTTPClientTransport(
+        new URL(`${baseUrl}?directory=1`),
+      );
+      await client.connect(transport);
+      try {
+        const { tools } = await client.listTools();
+        const search = tools.find((t) => t.name === 'search') as
+          | { _meta?: Record<string, unknown> }
+          | undefined;
+        expect(search).toBeDefined();
+        expect(search?._meta?.['openai/outputTemplate']).toBeUndefined();
+      } finally {
+        await client.close();
+      }
+    });
 
     it('通常 URL (widgets なし) では search に _meta が付かない (claude.ai 経路)', async () => {
       const client = new Client(

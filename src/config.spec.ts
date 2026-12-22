@@ -21,7 +21,9 @@ describe('config stage resolution', () => {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const config = require('./config') as typeof import('./config');
       expect(config.RUNTIME_STAGE).toBe('prod');
-      expect(config.REPORTFLOW_API_BASE_URL).toBe('https://api.re-port-flow.com');
+      expect(config.REPORTFLOW_API_BASE_URL).toBe(
+        'https://api.re-port-flow.com',
+      );
       expect(config.MCP_RESOURCE_URL).toBe('https://mcp.re-port-flow.com');
       expect(config.REPORTFLOW_OAUTH_ISSUER_URL).toBe(
         'https://re-port-flow.com/api/v1',
@@ -74,8 +76,10 @@ describe('config stage resolution', () => {
         'pdf:generate',
       ]);
       expect(prm.bearer_methods_supported).toEqual(['header']);
+      // 仕様変更 (PRJ-3-3341): 旧値 https://re-port-flow.com/docs/mcp は本番で
+      // アプリのトップ画面を返していた。実在する MCP の文書 (英語版) を指す。
       expect(prm.resource_documentation).toBe(
-        'https://re-port-flow.com/docs/mcp',
+        'https://doc.re-port-flow.com/en/docs/integrations/mcp',
       );
     });
   });

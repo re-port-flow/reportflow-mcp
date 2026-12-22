@@ -99,13 +99,16 @@ export const buildProtectedResourceMetadata = (
   // authorization_servers には reposts-api の issuer ではなく MCP サーバー自身を指定する。
   // reposts-api issuer はパスベース (https://...re-port-flow.com/api/v1) であるため、
   // RFC 8414 の AS metadata URL が /.well-known/oauth-authorization-server/api/v1 になり
-  // Claude.ai がそのパスを解決できず DCR に進めない。
+  // Claude.ai がそのパスを解決できずクライアント登録（CIMD / DCR）に進めない。
   // MCP サーバー自身はルートドメインで /.well-known/oauth-authorization-server を配信し
   // registration_endpoint / authorize / token も全て proxy しているため、
-  // MCP_RESOURCE_URL を AS とすることで Claude.ai が RFC 8414 → DCR → 認可フローを
-  // 正常に完走できる。
+  // MCP_RESOURCE_URL を AS とすることで Claude.ai が RFC 8414 → CIMD → 認可フローを
+  // 正常に完走できる（CIMD に対応しないクライアントは DCR を使う）。
   authorization_servers: [MCP_RESOURCE_URL],
   scopes_supported: [...SUPPORTED_SCOPES],
   bearer_methods_supported: ['header'],
-  resource_documentation: 'https://re-port-flow.com/docs/mcp',
+  // 審査者・利用者が読む MCP の文書 (RFC 9728)。旧値 https://re-port-flow.com/docs/mcp は
+  // 本番でアプリのトップ画面 (SPA) を返し、文書に届かなかった (PRJ-3-3341)。
+  resource_documentation:
+    'https://doc.re-port-flow.com/en/docs/integrations/mcp',
 });

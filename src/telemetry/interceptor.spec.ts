@@ -40,6 +40,27 @@ describe('withTelemetry', () => {
     expect(typeof client.events[0].properties?.durationMs).toBe('number');
   });
 
+  it('公開フォームのツールだけ source を付け、入力は載せない (PRJ-3-3505)', async () => {
+    const client = new RecordingClient();
+    for (const tool of ['generate_pdf_from_public_form', 'generate_pdf_sync']) {
+      await withTelemetry(client, tool, ok, noWorkspace)({ url: 'secret-url' });
+    }
+    await expect(
+      withTelemetry(
+        client,
+        'get_public_form',
+        () => Promise.reject(new TypeError('x')),
+        noWorkspace,
+      )({}),
+    ).rejects.toThrow('x');
+    expect(client.events.map((event) => event.properties?.source)).toEqual([
+      'public_form',
+      undefined,
+      'public_form',
+    ]);
+    expect(JSON.stringify(client.events)).not.toContain('secret-url');
+  });
+
   it('emits success=false + errorClass when result.isError is true', async () => {
     const client = new RecordingClient();
     const wrapped = withTelemetry(

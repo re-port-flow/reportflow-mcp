@@ -263,7 +263,9 @@ describe('MCP Apps ブリッジ (PRJ-3-2694)', () => {
       params: { arguments: { designId: 'd1' } },
     });
     expect(w.text()).not.toContain('現在のテンプレート');
-    expect(w.text()).toContain('結果が大きすぎて ChatGPT に表示されませんでした');
+    expect(w.text()).toContain(
+      '結果が大きすぎて ChatGPT に表示されませんでした',
+    );
     // 古い結果ではなく、今の呼び出しの入力で 1 回だけ取り直す
     await new Promise((r) => setTimeout(r, 0));
     const calls = w.sent.filter((m) => m['method'] === 'tools/call');

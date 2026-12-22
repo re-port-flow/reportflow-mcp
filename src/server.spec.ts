@@ -7,14 +7,19 @@ import {
   fixedAuthorization,
 } from './integration/helpers/createTestClient';
 import { DESIGN_EDITOR_WIDGET_URI } from './widgets/design-editor';
+import { PDF_DOWNLOAD_PROBE_WIDGET_URI } from './widgets/pdf-download-probe';
+import { PDF_SAVE_WIDGET_URI } from './widgets/pdf-save';
+import { PUBLISHED_WIDGET_URIS } from './widgets/widget-versions';
 import { DESIGN_EDITOR_TOOL_NAMES } from './tools/design-editor-common';
 import {
   CHATGPT_SERVER_INSTRUCTIONS,
+  DIRECTORY_SERVER_INSTRUCTIONS,
   SERVER_INSTRUCTIONS,
 } from './instructions';
 import { SUPPORTED_SCOPES } from './config';
 import { securitySchemesForTool } from './oauth-scopes';
-import { SAMPLE_GENERATION_POLICY } from './tools/sample-policy';
+import { TOOL_ENGLISH_SUMMARIES } from './tool-english-summaries';
+import { PARAMS_VALUE_NOTE } from './tools/sample-policy';
 import {
   TEMPLATE_LIST_WIDGET_URI,
   WIDGET_MIME_TYPE,
@@ -290,10 +295,10 @@ describe('Tool annotations (WS2c)', () => {
       expect(tool.annotations?.openWorldHint).toBe(true);
     });
 
-    // PRJ-3-2280: 説明文だけを変えた。公開される説明に方針の文が載り、入力項目は変わらない。
-    it('get_design_parameters / generate_pdf_sync: 説明にサンプル方針が載り、入力項目は変わらない', () => {
+    // PRJ-3-2280: 説明文だけを変えた。公開される説明に値の扱いの文が載り、入力項目は変わらない。
+    it('get_design_parameters / generate_pdf_sync: 説明に params の値の扱いが載り、入力項目は変わらない', () => {
       const params = findTool(tools, 'get_design_parameters');
-      expect(params.description).toContain(SAMPLE_GENERATION_POLICY);
+      expect(params.description).toContain(PARAMS_VALUE_NOTE);
       expect(Object.keys(params.inputSchema.properties ?? {}).sort()).toEqual([
         'designId',
         'version',
@@ -301,7 +306,7 @@ describe('Tool annotations (WS2c)', () => {
       expect(params.inputSchema.required ?? []).toEqual(['designId']);
 
       const sync = findTool(tools, 'generate_pdf_sync');
-      expect(sync.description).toContain(SAMPLE_GENERATION_POLICY);
+      expect(sync.description).toContain(PARAMS_VALUE_NOTE);
       expect(Object.keys(sync.inputSchema.properties ?? {}).sort()).toEqual([
         'content',
         'designId',
@@ -362,10 +367,12 @@ describe('McpServer instructions (PRJ-3-1373)', () => {
   const getInstructions = async (
     mode: 'stdio' | 'http',
     enableWidgets = false,
+    omitUpgradePromotion = false,
   ) => {
     const server = createMcpServer({
       mode,
       enableWidgets,
+      omitUpgradePromotion,
       ...adminAuthorizationOptions(),
     });
     const client = new Client({ name: 'test-client', version: '0.0.0' });
@@ -393,6 +400,45 @@ describe('McpServer instructions (PRJ-3-1373)', () => {
     );
     // stdio は enableWidgets を渡しても widget を開かないので共通の文案のまま
     expect(await getInstructions('stdio', true)).toBe(SERVER_INSTRUCTIONS);
+  });
+
+  it('外部ディレクトリ経由 (omitUpgradePromotion) は勧誘を外した文案を返す (PRJ-3-3342)', async () => {
+    expect(await getInstructions('http', false, true)).toBe(
+      DIRECTORY_SERVER_INSTRUCTIONS,
+    );
+    // ChatGPT App 経路は従来どおり ChatGPT 用 (編集ツールの案内を含む)
+    expect(await getInstructions('http', true, true)).toBe(
+      CHATGPT_SERVER_INSTRUCTIONS,
+    );
+    // stdio はフラグを渡しても共通の文案のまま
+    expect(await getInstructions('stdio', false, true)).toBe(
+      SERVER_INSTRUCTIONS,
+    );
+  });
+
+  it('外部ディレクトリ用の文案: 勧誘を含まず、この経路に無い編集ツールを案内しない (PRJ-3-3342)', () => {
+    expect(DIRECTORY_SERVER_INSTRUCTIONS).not.toMatch(/proactively/i);
+    expect(DIRECTORY_SERVER_INSTRUCTIONS).not.toContain('has just connected');
+    expect(DIRECTORY_SERVER_INSTRUCTIONS).not.toContain('upgrade link');
+    expect(DIRECTORY_SERVER_INSTRUCTIONS).not.toContain('upgrade guidance');
+    expect(DIRECTORY_SERVER_INSTRUCTIONS).toContain(
+      'Do not pass on suggestions to upgrade or buy',
+    );
+    expect(DIRECTORY_SERVER_INSTRUCTIONS).not.toContain('create_blank_design');
+    expect(DIRECTORY_SERVER_INSTRUCTIONS).not.toContain(
+      'preview_design_changes',
+    );
+    // 足りない値は聞く・事業データを作らない、は残す
+    expect(DIRECTORY_SERVER_INSTRUCTIONS).toContain('ask for them');
+    expect(DIRECTORY_SERVER_INSTRUCTIONS).toContain(
+      'Never invent business data',
+    );
+    // ChatGPT 用との違いは編集ツールの 1 行だけ (写しを増やしていない)
+    const chatgptLines = CHATGPT_SERVER_INSTRUCTIONS.split('\n');
+    const directoryLines = DIRECTORY_SERVER_INSTRUCTIONS.split('\n');
+    expect(chatgptLines.filter((l) => !directoryLines.includes(l))).toEqual([
+      expect.stringContaining('create_blank_design'),
+    ]);
   });
 
   it('ChatGPT 用の文案: 依頼前の勧誘とアップグレードの導線を含まない (PRJ-3-2957)', () => {
@@ -576,6 +622,259 @@ describe('Apps SDK widget wiring (PR-2)', () => {
     await close();
   });
 
+  describe('generate_pdf_sync の PDF 保存 widget (PRJ-3-3210)', () => {
+    it('ChatGPT App 経路だけ outputTemplate を付け、widget を読める', async () => {
+      const { client, close } = await connect('http', true);
+      const tool = (await client.listTools()).tools.find(
+        (t) => t.name === 'generate_pdf_sync',
+      ) as { _meta?: Record<string, unknown> };
+      expect(tool._meta?.['openai/outputTemplate']).toBe(PDF_SAVE_WIDGET_URI);
+      const read = await client.readResource({ uri: PDF_SAVE_WIDGET_URI });
+      expect(read.contents[0]?.mimeType).toBe(WIDGET_MIME_TYPE);
+      await close();
+    });
+
+    // widget の古い URI の照合は `ui://widget/<名前>{suffix}` なので、名前が別の widget の
+    // 接頭辞だと、先に登録した側が相手の古い URI を「見つからない」にする（セルフレビューの指摘）
+    it('PDF 保存 widget と検証用 widget が両方ある staging でも、公開済みの URI はすべて読める', async () => {
+      const saved = { ...process.env };
+      process.env.NODE_ENV = 'staging';
+      delete process.env.REPORTFLOW_PDF_DOWNLOAD_PROBE;
+      try {
+        const { client, close } = await connect('http', true);
+        for (const uri of Object.values(PUBLISHED_WIDGET_URIS).flat()) {
+          const read = await client.readResource({ uri });
+          expect(read.contents[0]?.mimeType).toBe(WIDGET_MIME_TYPE);
+        }
+        await close();
+      } finally {
+        process.env = saved;
+      }
+    });
+
+    it.each([
+      ['claude.ai 経路', 'http', false],
+      ['stdio', 'stdio', false],
+    ] as const)('%s では outputTemplate を付けない', async (_l, mode, w) => {
+      const { client, close } = await connect(mode, w);
+      const tool = (await client.listTools()).tools.find(
+        (t) => t.name === 'generate_pdf_sync',
+      ) as { _meta?: Record<string, unknown> };
+      expect(tool._meta?.['openai/outputTemplate']).toBeUndefined();
+      await close();
+    });
+  });
+
+  // PRJ-3-3210: PDF ダウンロード形式の検証ツールは staging の ChatGPT App 経路だけに出す
+  describe('pdf_download_probe の登録条件 (PRJ-3-3210)', () => {
+    const PROBE_TOOLS = ['pdf_download_probe', 'pdf_download_probe_report'];
+    const PROBE_WIDGET = PDF_DOWNLOAD_PROBE_WIDGET_URI;
+    const saved = { ...process.env };
+    afterEach(() => {
+      process.env = { ...saved };
+    });
+
+    it.each([
+      ['staging + ChatGPT App 経路', 'staging', 'http', true, true],
+      ['staging + claude.ai 経路', 'staging', 'http', false, false],
+      ['staging + stdio', 'staging', 'stdio', false, false],
+      ['production + ChatGPT App 経路', 'production', 'http', true, false],
+    ] as const)(
+      '%s → 登録=%s',
+      async (_label, nodeEnv, mode, enableWidgets, expected) => {
+        process.env.NODE_ENV = nodeEnv;
+        delete process.env.REPORTFLOW_PDF_DOWNLOAD_PROBE;
+        const { client, close } = await connect(mode, enableWidgets);
+        const names = (await client.listTools()).tools.map((t) => t.name);
+        const uris = (await client.listResources()).resources.map((r) => r.uri);
+        for (const name of PROBE_TOOLS) {
+          expect(names.includes(name)).toBe(expected);
+        }
+        expect(uris.includes(PROBE_WIDGET)).toBe(expected);
+        await close();
+      },
+    );
+
+    it('報告ツールはモデルから隠し、ウィジェットから呼べる', async () => {
+      process.env.NODE_ENV = 'staging';
+      // 外から =0 が渡っていても、staging の既定で登録される前提で検証する
+      delete process.env.REPORTFLOW_PDF_DOWNLOAD_PROBE;
+      const { client, close } = await connect('http', true);
+      const report = (await client.listTools()).tools.find(
+        (t) => t.name === 'pdf_download_probe_report',
+      ) as { _meta?: Record<string, unknown> };
+      expect(report._meta).toMatchObject({
+        'openai/widgetAccessible': true,
+        ui: { visibility: ['app'] },
+        'openai/visibility': 'private',
+      });
+      const ok = (await client.callTool({
+        name: 'pdf_download_probe_report',
+        arguments: {
+          results: [{ method: 'dl-embedded-ascii', outcome: 'resolved' }],
+          hostCapabilities: ['downloadFile'],
+        },
+      })) as { isError?: boolean };
+      expect(ok.isError).toBeFalsy();
+      // 入力の上限（results は 20 件まで）を超えたら受け付けない
+      const tooMany = (await client.callTool({
+        name: 'pdf_download_probe_report',
+        arguments: {
+          results: Array.from({ length: 21 }, () => ({
+            method: 'x',
+            outcome: 'resolved',
+          })),
+        },
+      })) as { isError?: boolean };
+      expect(tooMany.isError).toBe(true);
+      await close();
+    });
+
+    it('呼ぶと固定のダミー PDF を候補の形式で返し、widget を結びつける', async () => {
+      process.env.NODE_ENV = 'staging';
+      // 外から =0 が渡っていても、staging の既定で登録される前提で検証する
+      delete process.env.REPORTFLOW_PDF_DOWNLOAD_PROBE;
+      const { client, close } = await connect('http', true);
+      const tool = (await client.listTools()).tools.find(
+        (t) => t.name === 'pdf_download_probe',
+      ) as { _meta?: Record<string, unknown> };
+      expect(tool._meta?.['openai/outputTemplate']).toBe(PROBE_WIDGET);
+      const result = (await client.callTool({
+        name: 'pdf_download_probe',
+        arguments: {},
+      })) as {
+        content: { type: string }[];
+        _meta?: Record<string, unknown>;
+        isError?: boolean;
+      };
+      expect(result.isError).toBeUndefined();
+      expect(result.content.map((c) => c.type)).toEqual([
+        'text',
+        'resource',
+        'resource_link',
+        'resource_link',
+      ]);
+      expect(result._meta?.['io.modelcontextprotocol/files']).toBeDefined();
+      expect(result._meta?.['reportflow/pdfDownloadProbe']).toBeDefined();
+      await close();
+    });
+  });
+
+  // PRJ-3-3371: 会話の画像の受け取り。ChatGPT App 経路で、有効にした環境だけに出す
+  describe('会話の画像の受け取りツールの登録条件 (PRJ-3-3371)', () => {
+    const IMAGE_TOOLS = ['register_design_image', 'image_handoff_probe'];
+    const saved = { ...process.env };
+    beforeEach(() => {
+      delete process.env.REPORTFLOW_DESIGN_IMAGE_IMPORT;
+      delete process.env.REPORTFLOW_IMAGE_HANDOFF_PROBE;
+    });
+    afterEach(() => {
+      process.env = { ...saved };
+    });
+
+    it.each([
+      ['staging + ChatGPT App 経路', 'staging', 'http', true, IMAGE_TOOLS],
+      ['staging + claude.ai 経路', 'staging', 'http', false, []],
+      ['staging + stdio', 'staging', 'stdio', true, []],
+      ['production（設定なし）', 'production', 'http', true, []],
+    ] as const)('%s', async (_label, nodeEnv, mode, widgets, expected) => {
+      process.env.NODE_ENV = nodeEnv;
+      const { client, close } = await connect(mode, widgets);
+      const names = (await client.listTools()).tools.map((t) => t.name);
+      expect(IMAGE_TOOLS.filter((name) => names.includes(name))).toEqual(
+        expected,
+      );
+      await close();
+    });
+
+    // 本番の wrangler.jsonc の vars と同じ設定
+    it.each([
+      ['ChatGPT App 経路', 'http', true, ['register_design_image']],
+      ['claude.ai 経路', 'http', false, []],
+      ['stdio', 'stdio', true, []],
+    ] as const)(
+      'production で有効にすると登録だけが出る: %s',
+      async (_label, mode, widgets, expected) => {
+        process.env.NODE_ENV = 'production';
+        process.env.REPORTFLOW_DESIGN_IMAGE_IMPORT = '1';
+        const { client, close } = await connect(mode, widgets);
+        const names = (await client.listTools()).tools.map((t) => t.name);
+        expect(IMAGE_TOOLS.filter((name) => names.includes(name))).toEqual(
+          expected,
+        );
+        await close();
+      },
+    );
+
+    it('file を fileParams に挙げ、公式資料どおり 4 項目を宣言して 2 項目だけ必須にする', async () => {
+      process.env.NODE_ENV = 'staging';
+      const { client, close } = await connect('http', true);
+      const { tools } = await client.listTools();
+      for (const name of IMAGE_TOOLS) {
+        const tool = tools.find((t) => t.name === name) as unknown as {
+          _meta?: Record<string, unknown>;
+          inputSchema: {
+            properties: Record<
+              string,
+              { properties: Record<string, unknown>; required: string[] }
+            >;
+            required: string[];
+          };
+        };
+        expect(tool._meta?.['openai/fileParams']).toEqual(['file']);
+        expect(tool.inputSchema.required).toContain('file');
+        const file = tool.inputSchema.properties.file;
+        expect(Object.keys(file.properties).sort()).toEqual([
+          'download_url',
+          'file_id',
+          'file_name',
+          'mime_type',
+        ]);
+        expect([...file.required].sort()).toEqual(['download_url', 'file_id']);
+      }
+      await close();
+    });
+
+    it('編集権限が無くなっていたら、ファイルを取りに行く前に拒否する', async () => {
+      process.env.NODE_ENV = 'staging';
+      const fetchSpy = jest
+        .spyOn(global, 'fetch')
+        .mockRejectedValue(new Error('must not be called'));
+      jest.mocked(getAuthWorkspaceId).mockClear();
+      const server = createMcpServer({
+        mode: 'http',
+        enableWidgets: true,
+        capabilities: fixedAuthorization('ADMIN').capabilities,
+        resolveAuthorization: () => Promise.resolve(fixedAuthorization('READ')),
+        telemetry: { track: jest.fn(), flush: () => Promise.resolve() },
+      });
+      const client = new Client({ name: 'test-client', version: '0.0.0' });
+      const [clientTransport, serverTransport] =
+        InMemoryTransport.createLinkedPair();
+      await Promise.all([
+        server.connect(serverTransport),
+        client.connect(clientTransport),
+      ]);
+      const result = (await client.callTool({
+        name: 'register_design_image',
+        arguments: {
+          file: {
+            download_url: 'https://files.oaiusercontent.com/a',
+            file_id: 'f',
+          },
+          pageId: 'p1',
+        },
+      })) as { isError?: boolean; content: { text: string }[] };
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('編集者 (WRITE) 以上');
+      // ハンドラーの最初の処理（ワークスペースの解決）にも届いていない = ガードが止めた
+      expect(getAuthWorkspaceId).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      fetchSpy.mockRestore();
+      await client.close();
+    });
+  });
+
   describe('Slack 状態カードの opt-in (PRJ-3-2563)', () => {
     const SLACK_TOOLS = ['generate_pdfs_async', 'get_generation_status'];
     const connectSlack = async (
@@ -710,6 +1009,50 @@ describe('Apps SDK widget wiring (PR-2)', () => {
       expect(resources.map((r) => r.uri)).toContain(DESIGN_EDITOR_WIDGET_URI);
       const read = await client.readResource({ uri: DESIGN_EDITOR_WIDGET_URI });
       expect(read.contents[0].mimeType).toBe(WIDGET_MIME_TYPE);
+      await close();
+    });
+
+    // PRJ-3-3211: URI に中身のハッシュを入れた。デプロイ前に取ったツールの定義や前に表示した
+    // 会話の widget が公開したことのある古い URI を読みに来ても、今の HTML を返す
+    it('公開したことのある古い design-editor の URI（ハッシュの無い固定 URI）でも今の HTML を返す', async () => {
+      const uri = PUBLISHED_WIDGET_URIS['design-editor'][0];
+      const { client, close } = await connectAs('http', true);
+      const [legacy, current] = await Promise.all([
+        client.readResource({ uri }),
+        client.readResource({ uri: DESIGN_EDITOR_WIDGET_URI }),
+      ]);
+      const textOf = (c: (typeof legacy.contents)[number]) =>
+        'text' in c ? String(c.text) : '';
+      expect(legacy.contents[0].uri).toBe(uri);
+      expect(legacy.contents[0].mimeType).toBe(WIDGET_MIME_TYPE);
+      expect(textOf(legacy.contents[0])).toBe(textOf(current.contents[0]));
+      // 一覧には今の URI だけを出す
+      const { resources } = await client.listResources();
+      expect(resources.map((r) => r.uri)).not.toContain(uri);
+      await close();
+    });
+
+    // 一覧に無い URI（新しい版のハッシュを含む）に今の HTML を返すと、ローリングデプロイ中に
+    // 古い版のサーバーが新しい URI へ古い HTML を返し、それが ChatGPT にキャッシュされる
+    it('公開したことの無い URI（新しい版のハッシュ）は見つからないにする', async () => {
+      const { client, close } = await connectAs('http', true);
+      await expect(
+        client.readResource({
+          uri: 'ui://widget/design-editor-000000000000.html',
+        }),
+      ).rejects.toThrow(/not found/i);
+      await close();
+    });
+
+    it('別の widget の古い URI を design-editor の HTML で返さない', async () => {
+      const { client, close } = await connectAs('http', true);
+      const read = await client.readResource({
+        uri: 'ui://widget/template-list.html',
+      });
+      const c = read.contents[0];
+      expect('text' in c ? String(c.text) : '').toContain(
+        'reportflow-templates',
+      );
       await close();
     });
 
@@ -914,6 +1257,443 @@ describe('Apps SDK widget wiring (PR-2)', () => {
         await close();
       },
     );
+
+    // ─── Claude の検証プロファイル（PRJ-3-3452 / PRJ-3-3454） ──────────────────
+    describe('Claude の検証プロファイル (PRJ-3-3452)', () => {
+      const APPLY_ARGS = {
+        designId: 'd1',
+        version: 3,
+        expectedRevision: 'rev-1',
+        executionId: '123e4567-e89b-42d3-a456-426614174000',
+        batch: {
+          schemaVersion: 2,
+          operations: [
+            {
+              kind: 'update_object',
+              pageId: 'p1',
+              objectId: 'o1',
+              patch: { text: '検証用請求書' },
+            },
+          ],
+        },
+        proposalToken: 'v1.invalid',
+      };
+      const connectClaude = async (
+        options: {
+          mode?: 'stdio' | 'http';
+          enableWidgets?: boolean;
+          apply?: 'diagnostic' | 'live';
+          role?: 'ADMIN' | 'READ' | 'WRITE';
+        } = {},
+      ) => {
+        const server = createMcpServer({
+          mode: options.mode ?? 'http',
+          enableWidgets: options.enableWidgets ?? false,
+          claudeEditor: { apply: options.apply ?? 'diagnostic' },
+          ...authorizationOptions(fixedAuthorization(options.role ?? 'ADMIN')),
+          telemetry: { track: jest.fn(), flush: () => Promise.resolve() },
+        });
+        const client = new Client({ name: 'claude-ai', version: '0.0.0' });
+        const [clientTransport, serverTransport] =
+          InMemoryTransport.createLinkedPair();
+        await Promise.all([
+          server.connect(serverTransport),
+          client.connect(clientTransport),
+        ]);
+        return { client, close: () => client.close() };
+      };
+
+      let logSpy: jest.SpyInstance;
+      let fetchSpy: jest.SpyInstance;
+      beforeEach(() => {
+        logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+        fetchSpy = jest
+          .spyOn(global, 'fetch')
+          .mockRejectedValue(new Error('テストでは API を呼ばない'));
+        jest.mocked(getAuthWorkspaceId).mockReset();
+      });
+      afterEach(() => {
+        logSpy.mockRestore();
+        fetchSpy.mockRestore();
+      });
+      const loggedEvents = (event: string): Array<Record<string, unknown>> =>
+        logSpy.mock.calls
+          .map(([line]) => {
+            try {
+              return JSON.parse(String(line)) as Record<string, unknown>;
+            } catch {
+              return null;
+            }
+          })
+          .filter(
+            (entry): entry is Record<string, unknown> =>
+              entry !== null && entry['event'] === event,
+          );
+
+      it('開く・プレビュー・適用だけを出し、白紙作成は出さない', async () => {
+        const { client, close } = await connectClaude();
+        const { tools } = (await client.listTools()) as {
+          tools: ListedTool[];
+        };
+        const names = tools.map((t) => t.name);
+        expect(names).toEqual(
+          expect.arrayContaining([
+            'open_design_editor',
+            'preview_design_changes',
+            'apply_design_changes',
+          ]),
+        );
+        expect(names).not.toContain('create_blank_design');
+        // ChatGPT 専用の画像受け取り・検証ツールも混ぜない
+        expect(names).not.toContain('register_design_image');
+        expect(names).not.toContain('image_handoff_probe');
+        expect(names).not.toContain('pdf_download_probe');
+        await close();
+      });
+
+      it('開く・プレビューは標準の _meta.ui.resourceUri で編集 widget を参照し、ChatGPT のキーを付けない', async () => {
+        const { client, close } = await connectClaude();
+        const { tools } = (await client.listTools()) as {
+          tools: ListedTool[];
+        };
+        for (const name of ['open_design_editor', 'preview_design_changes']) {
+          const meta = tools.find((t) => t.name === name)?._meta ?? {};
+          expect(meta['ui']).toEqual({ resourceUri: DESIGN_EDITOR_WIDGET_URI });
+          expect(meta['ui/resourceUri']).toBe(DESIGN_EDITOR_WIDGET_URI);
+          expect(
+            Object.keys(meta).filter((k) => k.startsWith('openai/')),
+          ).toEqual([]);
+        }
+        // search など編集以外のツールに ChatGPT の widget を付けない
+        const search = tools.find((t) => t.name === 'search');
+        expect(search?._meta?.['openai/outputTemplate']).toBeUndefined();
+        await close();
+      });
+
+      it('適用はモデルから隠す（ui.visibility=app だけ）書き込みとして宣言する', async () => {
+        const { client, close } = await connectClaude();
+        const { tools } = (await client.listTools()) as {
+          tools: ListedTool[];
+        };
+        const apply = tools.find((t) => t.name === 'apply_design_changes');
+        expect(apply?._meta?.['ui']).toEqual({ visibility: ['app'] });
+        expect(
+          Object.keys(apply?._meta ?? {}).filter((k) =>
+            k.startsWith('openai/'),
+          ),
+        ).toEqual([]);
+        expect(apply?.annotations?.readOnlyHint).toBe(false);
+        expect(apply?.annotations?.destructiveHint).toBe(true);
+        await close();
+      });
+
+      it('編集 widget のリソースだけを出し、HTML を MCP Apps の MIME で返す', async () => {
+        const { client, close } = await connectClaude();
+        const { resources } = await client.listResources();
+        const uris = resources.map((r) => r.uri);
+        expect(uris).toContain(DESIGN_EDITOR_WIDGET_URI);
+        expect(uris).not.toContain(TEMPLATE_LIST_WIDGET_URI);
+        expect(uris).not.toContain(PDF_SAVE_WIDGET_URI);
+        const read = await client.readResource({
+          uri: DESIGN_EDITOR_WIDGET_URI,
+        });
+        expect(read.contents[0].mimeType).toBe(WIDGET_MIME_TYPE);
+        expect(WIDGET_MIME_TYPE).toBe('text/html;profile=mcp-app');
+        await close();
+      });
+
+      it('READ ロールには適用を出さない（認可は従来どおりロールで決まる）', async () => {
+        const { client, close } = await connectClaude({ role: 'READ' });
+        const names = (await client.listTools()).tools.map((t) => t.name);
+        expect(names).toContain('open_design_editor');
+        expect(names).toContain('preview_design_changes');
+        expect(names).not.toContain('apply_design_changes');
+        await close();
+      });
+
+      it('診断モード（既定）の適用は API を呼ばず、保存していないことを失敗として返す', async () => {
+        const { client, close } = await connectClaude({ role: 'WRITE' });
+        const result = (await client.callTool({
+          name: 'apply_design_changes',
+          arguments: APPLY_ARGS,
+        })) as {
+          isError?: boolean;
+          structuredContent?: Record<string, unknown>;
+          _meta?: Record<string, unknown>;
+          content: Array<{ type: string; text: string }>;
+        };
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toEqual({
+          view: 'apply_diagnostic',
+          applied: false,
+          designId: 'd1',
+        });
+        // ウィジェットが「反映しました」と出さない（view が applied でない）
+        expect(result.structuredContent?.['view']).not.toBe('applied');
+        expect(result._meta?.['reportflow/view']).toEqual(
+          result.structuredContent,
+        );
+        expect(result.content[0].text).toContain('保存していません');
+        // 書き込みの経路（WS の解決・API）に一切入らない
+        expect(getAuthWorkspaceId).not.toHaveBeenCalled();
+        expect(fetchSpy).not.toHaveBeenCalled();
+        // サーバー側で「呼ばれた」ことを照合できる（中身・トークンは残さない）
+        const logged = loggedEvents('claude_editor_apply_diagnostic');
+        expect(logged).toEqual([
+          {
+            event: 'claude_editor_apply_diagnostic',
+            executionId: APPLY_ARGS.executionId,
+            hasProposalToken: true,
+          },
+        ]);
+        expect(JSON.stringify(logged)).not.toContain('検証用請求書');
+        expect(JSON.stringify(logged)).not.toContain('v1.invalid');
+        await close();
+      });
+
+      it('診断モードの適用も READ には拒否する（権限は変えない）', async () => {
+        const server = createMcpServer({
+          mode: 'http',
+          claudeEditor: { apply: 'diagnostic' },
+          capabilities: fixedAuthorization('ADMIN').capabilities,
+          resolveAuthorization: () =>
+            Promise.resolve(fixedAuthorization('READ')),
+          telemetry: { track: jest.fn(), flush: () => Promise.resolve() },
+        });
+        const client = new Client({ name: 'claude-ai', version: '0.0.0' });
+        const [clientTransport, serverTransport] =
+          InMemoryTransport.createLinkedPair();
+        await Promise.all([
+          server.connect(serverTransport),
+          client.connect(clientTransport),
+        ]);
+        const result = (await client.callTool({
+          name: 'apply_design_changes',
+          arguments: APPLY_ARGS,
+        })) as { isError?: boolean };
+        expect(result.isError).toBe(true);
+        expect(loggedEvents('claude_editor_apply_diagnostic')).toEqual([]);
+        await client.close();
+      });
+
+      it('live を明示したときだけ既存の適用処理（署名の検査）につなぐ', async () => {
+        jest.mocked(getAuthWorkspaceId).mockResolvedValue('ws1');
+        const { client, close } = await connectClaude({
+          apply: 'live',
+          role: 'WRITE',
+        });
+        const result = (await client.callTool({
+          name: 'apply_design_changes',
+          arguments: APPLY_ARGS,
+        })) as { structuredContent?: Record<string, unknown> };
+        // 署名が合わないので API は呼ばず proposal_mismatch（書き込みは起きない）
+        expect(result.structuredContent).toMatchObject({
+          view: 'apply_failed',
+          outcome: 'proposal_mismatch',
+        });
+        expect(loggedEvents('claude_editor_apply_diagnostic')).toEqual([]);
+        expect(fetchSpy).not.toHaveBeenCalled();
+        await close();
+      });
+
+      it('開く・プレビューの結果の大きさをログに残す（中身は残さない）', async () => {
+        // 一覧は ADMIN のまま、呼び出しはガードが拒否する（API に行かず error の結果を返す）
+        const server = createMcpServer({
+          mode: 'http',
+          claudeEditor: { apply: 'diagnostic' },
+          capabilities: fixedAuthorization('ADMIN').capabilities,
+          resolveAuthorization: () =>
+            Promise.resolve(fixedAuthorization('UNREAD')),
+          telemetry: { track: jest.fn(), flush: () => Promise.resolve() },
+        });
+        const client = new Client({ name: 'claude-ai', version: '0.0.0' });
+        const [clientTransport, serverTransport] =
+          InMemoryTransport.createLinkedPair();
+        await Promise.all([
+          server.connect(serverTransport),
+          client.connect(clientTransport),
+        ]);
+        await client.callTool({
+          name: 'open_design_editor',
+          arguments: { designId: 'd1' },
+        });
+        const [size] = loggedEvents('claude_editor_result_size');
+        expect(size).toMatchObject({
+          tool: 'open_design_editor',
+          route: 'claude_profile',
+          // テストのクライアントは claude-ai と名乗る
+          mcpClient: 'claude',
+          isError: true,
+          contentImages: 0,
+          contentImageChars: 0,
+          metaPreviewPages: 0,
+        });
+        expect(typeof size['totalChars']).toBe('number');
+        expect(Object.keys(size).sort()).toEqual(
+          [
+            'contentImageChars',
+            'contentImages',
+            'event',
+            'isError',
+            'mcpClient',
+            'metaPreviewPages',
+            'route',
+            'tool',
+            'totalChars',
+          ].sort(),
+        );
+        await client.close();
+      });
+
+      // 2026-12-20 の実機: `?widgets=1` の URL につながった Claude には、ChatGPT 独自のキー
+      // （openai/outputTemplate）しか届かず、編集画面も「適用」ボタンも描画されなかった
+      describe('ChatGPT 経路の URL に ChatGPT 宛てでないトークンで来た接続 (PRJ-3-3452)', () => {
+        const connectWidgets = async (chatgptClient?: boolean) => {
+          const server = createMcpServer({
+            mode: 'http',
+            enableWidgets: true,
+            ...(chatgptClient === undefined ? {} : { chatgptClient }),
+            oauthClientKind: chatgptClient === false ? 'dcr' : 'chatgpt',
+            capabilities: fixedAuthorization('ADMIN').capabilities,
+            // 呼び出しはガードが拒否する（API に行かず error の結果を返す）
+            resolveAuthorization: () =>
+              Promise.resolve(fixedAuthorization('UNREAD')),
+            telemetry: { track: jest.fn(), flush: () => Promise.resolve() },
+          });
+          const client = new Client({ name: 'claude-ai', version: '0.0.0' });
+          const [clientTransport, serverTransport] =
+            InMemoryTransport.createLinkedPair();
+          await Promise.all([
+            server.connect(serverTransport),
+            client.connect(clientTransport),
+          ]);
+          return client;
+        };
+
+        it('編集ツールに MCP Apps 標準のキーも付け、ChatGPT 経路の定義（白紙作成・openai/*）は残す', async () => {
+          const client = await connectWidgets(false);
+          const { tools } = (await client.listTools()) as {
+            tools: ListedTool[];
+          };
+          for (const name of [
+            'open_design_editor',
+            'create_blank_design',
+            'preview_design_changes',
+          ]) {
+            const tool = tools.find((t) => t.name === name);
+            expect(tool?._meta?.['ui']).toEqual({
+              resourceUri: DESIGN_EDITOR_WIDGET_URI,
+            });
+            expect(tool?._meta?.['ui/resourceUri']).toBe(
+              DESIGN_EDITOR_WIDGET_URI,
+            );
+            expect(tool?._meta?.['openai/outputTemplate']).toBe(
+              DESIGN_EDITOR_WIDGET_URI,
+            );
+          }
+          // 説明も Claude 向けに直す（「ChatGPT 内の編集画面」と案内させない）
+          const previewDescription =
+            (
+              tools.find((t) => t.name === 'preview_design_changes') as
+                | (ListedTool & { description?: string })
+                | undefined
+            )?.description ?? '';
+          expect(previewDescription).toContain(
+            'この接続では画像はモデルに渡りません',
+          );
+          for (const name of ['open_design_editor', 'create_blank_design']) {
+            const description =
+              (
+                tools.find((t) => t.name === name) as
+                  | (ListedTool & { description?: string })
+                  | undefined
+              )?.description ?? '';
+            expect(description).toContain('Claude 内の');
+            expect(description).not.toContain('ChatGPT 内の');
+          }
+          const apply = tools.find((t) => t.name === 'apply_design_changes');
+          expect(apply?._meta?.['ui']).toEqual({ visibility: ['app'] });
+          expect(apply?._meta?.['openai/visibility']).toBe('private');
+          await client.close();
+        });
+
+        it('結果の大きさをログに残す（Claude の上限に抑える経路を通る）', async () => {
+          const client = await connectWidgets(false);
+          for (const name of ['open_design_editor', 'create_blank_design']) {
+            await client.callTool({
+              name,
+              arguments:
+                name === 'open_design_editor'
+                  ? { designId: 'd1' }
+                  : { label: '検証' },
+            });
+          }
+          expect(
+            loggedEvents('claude_editor_result_size').map((e) => [
+              e['tool'],
+              e['route'],
+              e['clientKind'],
+            ]),
+          ).toEqual([
+            ['open_design_editor', 'widgets_non_chatgpt', 'dcr'],
+            ['create_blank_design', 'widgets_non_chatgpt', 'dcr'],
+          ]);
+          await client.close();
+        });
+
+        it.each([
+          ['ChatGPT 宛てのトークン', true],
+          ['指定なし（従来）', undefined],
+        ])(
+          '%s では従来の定義のままで、大きさのログも出さない',
+          async (_label, chatgptClient) => {
+            const client = await connectWidgets(chatgptClient);
+            const { tools } = (await client.listTools()) as {
+              tools: ListedTool[];
+            };
+            const open = tools.find((t) => t.name === 'open_design_editor') as
+              | (ListedTool & { description?: string })
+              | undefined;
+            expect(open?._meta?.['ui']).toBeUndefined();
+            expect(open?._meta?.['ui/resourceUri']).toBeUndefined();
+            expect(open?.description).toContain('ChatGPT 内の');
+            await client.callTool({
+              name: 'open_design_editor',
+              arguments: { designId: 'd1' },
+            });
+            expect(loggedEvents('claude_editor_result_size')).toEqual([]);
+            await client.close();
+          },
+        );
+      });
+
+      it('ChatGPT 経路（enableWidgets）が有効なら Claude のプロファイルは効かず、従来の定義のまま', async () => {
+        const { client, close } = await connectClaude({ enableWidgets: true });
+        const { tools } = (await client.listTools()) as {
+          tools: ListedTool[];
+        };
+        const open = tools.find((t) => t.name === 'open_design_editor');
+        expect(open?._meta?.['openai/outputTemplate']).toBe(
+          DESIGN_EDITOR_WIDGET_URI,
+        );
+        expect(open?._meta?.['ui']).toBeUndefined();
+        expect(tools.map((t) => t.name)).toContain('create_blank_design');
+        const apply = tools.find((t) => t.name === 'apply_design_changes');
+        expect(apply?._meta?.['openai/visibility']).toBe('private');
+        await close();
+      });
+
+      it('stdio では Claude のプロファイルを渡しても編集ツールを出さない', async () => {
+        const { client, close } = await connectClaude({ mode: 'stdio' });
+        const names = (await client.listTools()).tools.map((t) => t.name);
+        EDITOR_TOOLS.forEach((name) => expect(names).not.toContain(name));
+        const { resources } = await client.listResources();
+        expect(resources.map((r) => r.uri)).not.toContain(
+          DESIGN_EDITOR_WIDGET_URI,
+        );
+        await close();
+      });
+    });
   });
 
   it('stdio モード: widget リソースも search の _meta も登録されない', async () => {
@@ -1061,11 +1841,26 @@ describe('ツールの securitySchemes (PRJ-3-2694)', () => {
     });
     expect(
       byName.get('search_gallery_templates')?._meta?.['securitySchemes'],
-    ).toEqual([
-      { type: 'noauth' },
-      { type: 'oauth2', scopes: [...SUPPORTED_SCOPES] },
-    ]);
+    ).toEqual([{ type: 'oauth2', scopes: [...SUPPORTED_SCOPES] }]);
   });
+
+  // PRJ-3-3341: HTTP は未認証の tools/call を 401 で断るので、公開ギャラリーの
+  // ツールも「認証不要」と書かない。stdio は認証前でも呼べるので今の説明のまま。
+  it.each(['search_gallery_templates', 'get_gallery_template'])(
+    '%s の説明: http は連携が要ると書き、stdio は認証不要のまま',
+    async (name) => {
+      const http = (await listTools('http')).find((t) => t.name === name) as
+        | (ListedTool & { description?: string })
+        | undefined;
+      const stdio = (await listTools('stdio')).find((t) => t.name === name) as
+        | (ListedTool & { description?: string })
+        | undefined;
+      expect(http?.description).toContain('Re:port Flow との連携が必要');
+      expect(http?.description).not.toContain('認証不要');
+      expect(stdio?.description).toContain('（認証不要）');
+      expect(stdio?.description).not.toContain('連携が必要');
+    },
+  );
 
   it('http + slack: 既存の _meta.slack は残る', async () => {
     const tools = await listTools('http', { enableSlackBlocks: true });
@@ -1080,5 +1875,122 @@ describe('ツールの securitySchemes (PRJ-3-2694)', () => {
     for (const tool of tools) {
       expect(tool._meta?.['securitySchemes']).toBeUndefined();
     }
+  });
+});
+
+// PRJ-3-3342: 外部ディレクトリ経由の接続のツール一覧と、汎用 14 ツールの英語の要約。
+// 仕様変更 (PRJ-3-3505): 公開フォームの 3 ツールを追加して 11 → 14
+describe('外部ディレクトリ経由の接続と英語の要約 (PRJ-3-3342)', () => {
+  type Listed = {
+    name: string;
+    description?: string;
+    annotations?: { readOnlyHint?: boolean };
+  };
+  const list = async (
+    mode: 'stdio' | 'http',
+    flags: { enableWidgets?: boolean; omitUpgradePromotion?: boolean } = {},
+  ): Promise<Listed[]> => {
+    const server = createMcpServer({
+      mode,
+      ...flags,
+      ...adminAuthorizationOptions(),
+    });
+    const client = new Client({ name: 'test-client', version: '0.0.0' });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+    const { tools } = (await client.listTools()) as { tools: Listed[] };
+    await client.close();
+    return tools;
+  };
+  const GENERAL_TOOLS = Object.keys(TOOL_ENGLISH_SUMMARIES).sort();
+
+  it('外部ディレクトリ経由: 汎用の 14 ツールだけで、ChatGPT 専用ツールは出ない', async () => {
+    const names = (await list('http', { omitUpgradePromotion: true }))
+      .map((t) => t.name)
+      .sort();
+    expect(names).toEqual(GENERAL_TOOLS);
+    expect(names).toHaveLength(14);
+  });
+
+  it('通常の HTTP 接続のツール一覧も同じ 14 個', async () => {
+    expect((await list('http')).map((t) => t.name).sort()).toEqual(
+      GENERAL_TOOLS,
+    );
+  });
+
+  it.each([
+    ['通常', {}],
+    ['外部ディレクトリ', { omitUpgradePromotion: true }],
+    ['ChatGPT App', { enableWidgets: true }],
+  ] as const)(
+    'http (%s): 14 ツールの説明は英語の要約で始まり、日本語の本文も残る',
+    async (_label, flags) => {
+      const tools = await list('http', flags);
+      const stdio = new Map(
+        (await list('stdio')).map((t) => [t.name, t.description]),
+      );
+      for (const name of GENERAL_TOOLS) {
+        const tool = tools.find((t) => t.name === name);
+        const summary = TOOL_ENGLISH_SUMMARIES[name]!;
+        expect(tool?.description?.startsWith(`${summary}\n\n`)).toBe(true);
+        // 日本語の本文 (注意書きを含む) は消さない
+        expect(tool?.description).toMatch(/[\u3040-\u30ff]/);
+        // 書き込みのツールは副作用を書く。readOnlyHint と揃える
+        const readOnly = tool?.annotations?.readOnlyHint === true;
+        expect(summary.includes('Writes:')).toBe(!readOnly);
+        expect(summary.includes('Read-only')).toBe(readOnly);
+        // stdio の説明は変えない
+        expect(stdio.get(name)?.startsWith(summary)).not.toBe(true);
+      }
+    },
+  );
+
+  // PRJ-3-3463: Claude コネクタディレクトリの審査基準「Describe what the tool does, and
+  // don't tell Claude how to behave」。掲載の申請でも、説明に AI の動作や他ツールへの
+  // 指示を含まないことに同意している。指示は instructions に書く。
+  it.each([
+    ['http', 'http', {}],
+    ['http 外部ディレクトリ', 'http', { omitUpgradePromotion: true }],
+    ['stdio', 'stdio', {}],
+  ] as const)(
+    '%s: 説明と入出力の説明に、AI への指示の言い回しが無い',
+    async (_label, mode, flags) => {
+      const DIRECTIVE =
+        /ください|こと。|使うこと|必ず|【重要】|重要:|しないで|さない(?:。|$)|を確認）|も含める|で記述（|\b(?:always|never|must|do not|don't|make sure)\b/i;
+      const collect = (value: unknown): string[] => {
+        if (Array.isArray(value)) return value.flatMap(collect);
+        if (value === null || typeof value !== 'object') return [];
+        return Object.entries(value).flatMap(([key, child]) =>
+          key === 'description' && typeof child === 'string'
+            ? [child]
+            : collect(child),
+        );
+      };
+      const tools = await list(mode, flags);
+      expect(tools.length).toBeGreaterThanOrEqual(14);
+      const found = tools.flatMap((tool) =>
+        collect(tool)
+          .filter((text) => DIRECTIVE.test(text))
+          .map((text) => `${tool.name}: ${text}`),
+      );
+      expect(found).toEqual([]);
+    },
+  );
+
+  it('書き込みのツールは 4 つ (generate_pdf_sync / generate_pdfs_async / generate_pdf_from_public_form / copy_gallery_template)', () => {
+    expect(
+      GENERAL_TOOLS.filter((n) =>
+        TOOL_ENGLISH_SUMMARIES[n]!.includes('Writes:'),
+      ),
+    ).toEqual([
+      'copy_gallery_template',
+      'generate_pdf_from_public_form',
+      'generate_pdf_sync',
+      'generate_pdfs_async',
+    ]);
   });
 });

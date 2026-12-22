@@ -7,14 +7,15 @@ import {
   isSyncGenerationTimeout,
   SYNC_TIMEOUT_GUIDANCE,
 } from './sync-timeout.js';
-import { SAMPLE_GENERATION_POLICY } from './sample-policy.js';
+import { PARAMS_VALUE_NOTE } from './sample-policy.js';
+import { buildPdfFileMeta, PDF_EMBED_MAX_BYTES } from './pdf-file-embed.js';
 
 export const generatePdfSyncTool = {
   name: 'generate_pdf_sync',
   description:
-    'designId（テンプレートのID）とパラメータを指定してPDFを出力します。本ツール 1 回の呼び出しで結果提示が完結します (別途ダウンロード用ツールを呼ぶ必要はありません)。生成が 60 秒を超えると API がタイムアウト (504) し、PDF を受け取れません (サーバー側では生成が続き、ページが消費されることがあります)。60 秒を超えうる生成は generate_pdfs_async を使うこと。\n- stdio モード (Claude Desktop / Code): ローカルに保存し絶対パスも返します。outputDir で保存先を指定できます (未指定時はクライアントのワークスペース Roots または OS 一時ディレクトリ)。\n- HTTP モード (claude.ai / n8n 等): サーバー側には保存せず、fileUrl と requestId / fileId を返します。fileUrl は Re:port Flow Web アプリの出力履歴画面の URL で、ファイルを直接ダウンロードする URL ではありません (Re:port Flow にログインして開く画面です)。\n\n【重要】呼び出し前に必ず get_design_parameters でテンプレートの必要パラメータ構造を確認すること。' +
-    SAMPLE_GENERATION_POLICY +
-    '\n\n【passthrough のプライバシー注意】content.passthrough のトップレベルの文字列/数値の値は出力した PDF の XMP メタデータに埋め込まれ、PDF 受領者や OS のファイル検索 (Spotlight / Windows Search) から閲覧可能になるため、個人情報・機微情報を入れないこと。',
+    'designId（テンプレートのID）とパラメータを指定してPDFを出力します。1 回の呼び出しで生成の完了まで待ち、結果を返します。生成が 60 秒を超えると API がタイムアウト (504) し、PDF を受け取れません (サーバー側では生成が続き、ページが消費されることがあります)。60 秒を超えうる生成には、完了を待たずに受け付ける generate_pdfs_async が向いています。\n- stdio モード (Claude Desktop / Code): ローカルに保存し絶対パスも返します。outputDir で保存先を指定できます (未指定時はクライアントのワークスペース Roots または OS 一時ディレクトリ)。\n- HTTP モード (claude.ai / n8n 等): サーバー側には保存せず、fileUrl と requestId / fileId を返します。fileUrl は Re:port Flow Web アプリの出力履歴画面の URL で、ファイルを直接ダウンロードする URL ではありません (Re:port Flow にログインして開く画面です)。\n\nparams のキーと型は get_design_parameters が返すパラメータ構造に対応します。' +
+    PARAMS_VALUE_NOTE +
+    '\n\n【passthrough のプライバシー注意】content.passthrough のトップレベルの文字列/数値の値は出力した PDF の XMP メタデータに埋め込まれ、PDF 受領者や OS のファイル検索 (Spotlight / Windows Search) から閲覧可能になるため、個人情報・機微情報の受け渡しには向きません。',
 };
 
 export type GeneratePdfSyncInput = {
@@ -49,6 +50,12 @@ export type GeneratePdfSyncDeps = {
    * (既定: `workspace-usage.ts` の `resolvePlanNotice`)。テストからの差し替え用。
    */
   resolvePlanNotice?: PlanNoticeResolver;
+  /**
+   * ChatGPT App 経路（ウィジェット有効）の HTTP モードだけ true（PRJ-3-3210）。
+   * 同じ生成応答から PDF を受け取り、{@link PDF_EMBED_MAX_BYTES} 以下なら結果の `_meta` に
+   * 載せてウィジェットから保存させる。モデルに渡る content は変えない。
+   */
+  embedPdfFile?: boolean;
 };
 
 type TextContent = { type: 'text'; text: string };
@@ -59,11 +66,14 @@ type TextContent = { type: 'text'; text: string };
  *
  * claude.ai / Claude Desktop は MCP の EmbeddedResource から PDF を inline 表示
  * しないため、base64 blob は返さない (payload bloat を避け、fileUrl / filePath での
- * 受け渡しに一本化する)。
+ * 受け渡しに一本化する)。content には PDF の本体を入れない。例外は ChatGPT App 経路で、
+ * 1MB 以下の PDF をモデルに渡らない `_meta` に載せる (`embedPdfFile`。PRJ-3-3210)。
  */
 export type GeneratePdfSyncToolResult = {
   content: TextContent[];
   isError?: true;
+  /** ChatGPT App 経路の成功時だけ（`pdf-file-embed.ts`）。モデルには渡らない */
+  _meta?: Record<string, unknown>;
 };
 
 /**
@@ -99,12 +109,22 @@ export const handleGeneratePdfSync = async (
       mode !== 'http' && input.outputDir != null && deps.resolveAllowedRoots
         ? await deps.resolveAllowedRoots()
         : undefined;
-    const { filePath, fileUrl, requestId, fileId } = await generatePdfSync({
+    const embed = mode === 'http' && deps.embedPdfFile === true;
+    const {
+      data,
+      bodyOmitted,
+      fileName,
+      filePath,
+      fileUrl,
+      requestId,
+      fileId,
+    } = await generatePdfSync({
       designId: input.designId,
       version: input.version,
       content: input.content,
       outputDir,
       skipSave: mode === 'http',
+      ...(embed ? { readBodyUpTo: PDF_EMBED_MAX_BYTES } : {}),
       allowedRoots,
     });
 
@@ -126,7 +146,17 @@ export const handleGeneratePdfSync = async (
         ? `${summary}\n\n${JSON.stringify(withPlan, null, 2)}`
         : summary;
 
-    return { content: [{ type: 'text', text }] };
+    if (!embed) return { content: [{ type: 'text', text }] };
+    return {
+      content: [{ type: 'text', text }],
+      _meta: buildPdfFileMeta({
+        data,
+        fileName,
+        fallbackName: input.content.fileName,
+        fileUrl,
+        omitted: bodyOmitted,
+      }),
+    };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const guidance = isSyncGenerationTimeout(err)

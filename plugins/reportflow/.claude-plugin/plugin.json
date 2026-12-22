@@ -1,0 +1,21 @@
+{
+  "name": "reportflow",
+  "displayName": "Re:port Flow",
+  "version": "1.0.0",
+  "description": "Generate PDFs such as invoices, quotations and delivery notes from your Re:port Flow templates, through the Re:port Flow remote MCP server.",
+  "author": {
+    "name": "Re:port Flow",
+    "url": "https://re-port-flow.com"
+  },
+  "homepage": "https://doc.re-port-flow.com/en/docs/integrations/mcp",
+  "repository": "https://github.com/re-port-flow/reportflow-mcp",
+  "license": "MIT",
+  "keywords": ["pdf", "invoice", "quotation", "report", "template", "document-generation"],
+  "icon": "./assets/icon.svg",
+  "documentationUrl": "https://doc.re-port-flow.com/en/docs/integrations/mcp",
+  "privacyPolicyUrl": "https://lp.re-port-flow.com/en/privacypolicy/",
+  "termsOfServiceUrl": "https://lp.re-port-flow.com/en/terms/",
+  "network": {
+    "hosts": ["mcp.re-port-flow.com"]
+  }
+}

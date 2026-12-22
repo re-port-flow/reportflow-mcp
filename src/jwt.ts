@@ -19,8 +19,15 @@ export type JwtPayload = {
    * reposts-api が、登録済み redirect_uri がすべて ChatGPT のコネクタのコールバックの
    * クライアントにだけ載せる（PRJ-3-2950。reposts-api `oauth-client-platform.ts`）。
    * ChatGPT の既存プラグイン（DCR 登録）を client ID を変えずに識別するため。
+   * CIMD の接続では、client_id が ChatGPT の文書の URL（固定・接続ごとの
+   * どちらも）のときに載る（PRJ-3-3486）。
    */
   client_platform?: string;
+  /**
+   * RFC 7519 §4.1.4 の有効期限（UNIX 秒）。`workspace-role.ts` が、期限切れと
+   * 分かっているトークンで上流へ問い合わせないために読む（PRJ-3-3360）。
+   */
+  exp?: number;
 };
 
 export const decodeJwtPayload = (jwt: string): JwtPayload | null => {

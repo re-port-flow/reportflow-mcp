@@ -46,6 +46,19 @@ rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{
 #   rpc '<the initialize body above>' | jq -r '.result.instructions'
 
 echo
+# With an expired or rejected token every POST gets HTTP 401 with no JSON-RPC
+# body, so check the status first instead of piping an empty body into jq.
+if [ -n "$TOKEN" ]; then
+  status=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$MCP_URL" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -H "Authorization: Bearer $TOKEN" \
+    -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}')
+  if [ "$status" = "401" ]; then
+    echo "HTTP 401: the token is expired or was rejected. Run examples/oauth/get-token.sh for a new one." >&2
+    exit 1
+  fi
+fi
 echo "== tools/list (works unauthenticated) =="
 rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' |
   jq -r '.result.tools[].name'
@@ -53,9 +66,9 @@ rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' |
 echo
 echo "== tools/call =="
 if [ -z "$TOKEN" ]; then
-  # Every tools/call is gated, including the gallery tools whose descriptions
-  # say "no authentication" — that refers to the underlying REST API, not to
-  # this endpoint. The 401 response carries the RFC 9728 discovery header.
+  # Every tools/call is gated, including the gallery tools, even though the
+  # REST API behind them takes no credentials. The 401 response carries the
+  # RFC 9728 discovery header.
   echo "RF_ACCESS_TOKEN is not set; showing the 401 you would get:"
   curl -sS -i -X POST "$MCP_URL" \
     -H 'Content-Type: application/json' \
@@ -72,8 +85,10 @@ fi
 # data, because the API behind them takes no credentials. (And never use
 # copy_gallery_template as a smoke test: it creates a design on every call.)
 #
-# An invalid token does not come back as HTTP 401 here — the request succeeds
-# and the failure is reported as a tool error, hence the isError branch below.
+# An expired or rejected token gets HTTP 401 (rpc prints no JSON then). A token
+# without a workspace gets a JSON-RPC error, and some upstream failures come back
+# as a tool error, hence the .error and isError branches below.
 rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
   "name":"list_templates","arguments":{}}}' |
-  jq -r 'if .result.isError then "ERROR (token rejected?): " else "" end + (.result.content[]? | select(.type=="text") | .text)'
+  jq -r 'if .error then "ERROR (token rejected?): " + .error.message
+         else (if .result.isError then "ERROR (token rejected?): " else "" end + (.result.content[]? | select(.type=="text") | .text)) end'

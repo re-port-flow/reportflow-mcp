@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "reportflow": {
+      "type": "http",
+      "url": "https://mcp.re-port-flow.com/mcp"
+    }
+  }
+}

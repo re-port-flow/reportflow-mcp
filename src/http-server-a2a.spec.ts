@@ -76,7 +76,7 @@ describe('http-server A2A', () => {
       .send(skillMessage('list_templates', {}))
       .expect(401);
     expect(res.headers['www-authenticate']).toContain(
-      '/.well-known/oauth-protected-resource',
+      'resource_metadata="https://mcp.re-port-flow.com/.well-known/oauth-protected-resource"',
     );
   });
 
@@ -181,7 +181,7 @@ describe('http-server A2A', () => {
       .send(skillMessage('list_templates', {}))
       .expect(401);
     expect(res.headers['www-authenticate']).toContain(
-      '/.well-known/oauth-protected-resource',
+      'resource_metadata="https://mcp.re-port-flow.com/.well-known/oauth-protected-resource"',
     );
   });
 

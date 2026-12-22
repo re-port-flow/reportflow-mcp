@@ -22,6 +22,9 @@ const TOOL_NAMES = [
   'download_zip',
   'get_generation_status',
   'suggest_params',
+  'get_public_form',
+  'generate_pdf_from_public_form',
+  'list_public_form_pdfs',
 ] as const;
 
 const RESOURCE_URIS = [
@@ -33,6 +36,7 @@ const RESOURCE_URIS = [
 
 const allCapabilities = new Set<WorkspaceCapability>([
   'public',
+  'authenticated',
   'workspace.read',
   'workspace.generate',
   'workspace.write',

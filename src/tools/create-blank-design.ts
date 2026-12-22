@@ -13,6 +13,7 @@ import {
   errorResult,
   resolveWorkspaceId,
   type DesignEditorToolResult,
+  type DesignEditorResultOptions,
 } from './design-editor-common.js';
 import { handleOpenDesignEditor } from './open-design-editor.js';
 
@@ -35,7 +36,7 @@ import { handleOpenDesignEditor } from './open-design-editor.js';
 export const createBlankDesignTool = {
   name: 'create_blank_design',
   description:
-    'ユーザーが帳票・テンプレートを「新規で作って」「一から作って」のように明示的に新しく作るよう頼んだときに、白紙のテンプレートを 1 件作り、そのまま ChatGPT 内の編集画面（プレビュー付き）で開きます（要認証・ワークスペースの編集者以上・有料プラン）。ギャラリーの複製や既存テンプレートの designId は不要です。作る先のワークスペースは接続時の認可で決まっており、引数で変更できません。' +
+    'ユーザーが帳票・テンプレートを「新規で作って」「一から作って」のように明示的に新しく作るよう頼んだときに、白紙のテンプレートを 1 件作り、そのまま ChatGPT 内の編集画面（プレビュー付き）で開きます（要認証・ワークスペースの編集者以上）。ギャラリーの複製や既存テンプレートの designId は不要です。作る先のワークスペースは接続時の認可で決まっており、引数で変更できません。' +
     '既存のテンプレートを編集したい・PDF を出したいだけのときは呼ばないでください（既存の編集は open_design_editor、PDF は list_templates から）。' +
     '結果は open_design_editor と同じ（ページ・オブジェクト・用紙の大きさ・revision）なので、続けて preview_design_changes で依頼どおりの要素（タイトル・明細欄・合計欄など）を足す変更案を作ってください。変更はユーザーが画面の「適用」を押すまで保存されません（白紙のテンプレートは作成時点で保存されています）。' +
     '1 回の依頼で呼ぶのは 1 回だけです。結果が分からない失敗（タイムアウトなど）で再試行するときは、結果に出た requestId と同じ名前・用紙・向きで呼び直してください（同じ requestId なら 2 件目は作られません）。編集画面を開けなかったときは、作成済みの designId で open_design_editor を呼んでください（このツールを呼び直さない）。',
@@ -279,6 +280,8 @@ export const handleCreateBlankDesign = async (
   deps: {
     open?: typeof handleOpenDesignEditor;
     newRequestId?: () => string;
+    /** 作ったあとに開く結果の組み立て方（open_design_editor と同じ。PRJ-3-3452） */
+    resultOptions?: DesignEditorResultOptions;
   } = {},
 ): Promise<DesignEditorToolResult> => {
   const open = deps.open ?? handleOpenDesignEditor;
@@ -341,7 +344,7 @@ export const handleCreateBlankDesign = async (
   // 作成は済んでいる。ここから先の失敗で「作成に失敗した」と伝えると、モデルが作り直して白紙が増える
   let opened: DesignEditorToolResult;
   try {
-    opened = await open({ designId: created.designId });
+    opened = await open({ designId: created.designId }, deps.resultOptions);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     opened = errorResult(message);

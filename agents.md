@@ -60,45 +60,59 @@ walks the OAuth flow: [`examples/`](./examples/).
 | Call | No `Authorization` header |
 |---|---|
 | `initialize` | ✅ 200 |
-| `tools/list` | ✅ 200 — all 10 tools, with full schemas |
+| `tools/list` | ✅ 200 — only the two public-gallery tools (`search_gallery_templates`, `get_gallery_template`); after sign-in, up to 14 general-purpose tools, depending on your workspace role |
 | `tools/call` (**any** tool) | ❌ `401` `invalid_token` |
 
-So an agent can connect and discover the toolset with no credentials, but
+So an agent can connect and see the public-gallery tools with no credentials, but
 cannot execute anything. The `401` carries the RFC 9728 discovery header:
 
 ```
 WWW-Authenticate: Bearer realm="reportflow-mcp",
-  resource_metadata="https://mcp.re-port-flow.com/.well-known/oauth-protected-resource"
+  resource_metadata="https://mcp.re-port-flow.com/.well-known/oauth-protected-resource/mcp",
+  scope="openid profile designs:write pdf:generate"
 ```
 
-### The header is required; its value is only checked downstream
+### The header is required; its value decides your tool list
 
 That `401` is raised by the endpoint's own gate, which looks for a Bearer
-header and does not verify it. What happens next depends on the tool
-(measured against production on 2026-08-30 with a deliberately invalid token):
+header. When a header is sent, its value is used to resolve the caller's
+workspace role, and the tool list is built from that role:
 
-| `tools/call` with a **bad** token | Result |
+- A token that has **expired**, or that the upstream API **rejects**, gets an
+  HTTP `401` with the same `WWW-Authenticate` header on a `POST` — refresh it.
+  (For up to about five minutes after a token is revoked upstream, while its
+  resolved role is cached, you may still get `200` instead of `401`; tool calls
+  in that window fail with the *"再認証が必要です…"* tool error listed under
+  Errors below.)
+- A value that carries **no workspace** (for example a string that is not a
+  Re:port Flow access token) is treated like no token: you get `200` and only
+  the public-gallery tools.
+
+Measured against production on 2026-12-22 with a made-up string as the token
+(the second case):
+
+| Call with a **made-up** token | Result |
 |---|---|
-| `search_gallery_templates`, `get_gallery_template` | `200` and real data — the public gallery API behind them takes no credentials, so any string gets you in |
-| every workspace tool (`list_templates`, `generate_pdf_sync`, …) | `200` at the HTTP layer, but the JSON-RPC result is a tool error: *"再認証が必要です: 上流 API が 401"* (re-authentication required) |
+| `tools/list` | `200`, but only the two public-gallery tools — the same list as with no token |
+| `tools/call` `search_gallery_templates` / `get_gallery_template` | `200` and real data — the public gallery API behind them takes no credentials |
+| `tools/call` any workspace tool (`list_templates`, `generate_pdf_sync`, …) | `200` at the HTTP layer, but the JSON-RPC response is an error: `Tool list_templates disabled` |
 
 Two consequences worth building around:
 
-- **A gallery call is not proof of a token.** Neither is `tools/list`, which
-  never looks at the header at all. To find out whether a token is good, call a
-  workspace tool — `list_templates` is read-only and the cheapest of them.
-- **An expired token does not resurface as an HTTP `401`.** It comes back as a
-  successful response carrying a tool error, so a client that only branches on
-  the status code will read a dead token as a working one. Inspect the result.
-
-This also explains a discrepancy in the tool descriptions: the gallery tools say
-they need no authentication. That is true of the REST API underneath them, and
-almost true here — you still have to send *some* Bearer header to get past the
-endpoint gate.
+- **A gallery call is not proof of a token.** `tools/list` is a better hint:
+  if it shows only the two gallery tools, the token was not accepted or the
+  caller's role could not be resolved (the upstream API refused it with `403`
+  or did not answer). A member whose role cannot read the workspace sees the
+  two gallery tools plus the three public-form tools. A successful `list_templates` call (read-only, the cheapest
+  workspace tool) confirms it.
+- **Not every bad token resurfaces as an HTTP `401`.** Expired and rejected
+  tokens do, but a token without a workspace comes back as a `200` carrying a
+  JSON-RPC error, so a client that only branches on the status code can read it
+  as a working one. Inspect the result.
 
 ## Tools
 
-Ten tools are exposed over HTTP. (The stdio package publishes a few more —
+Up to fourteen tools are exposed over HTTP to a signed-in caller; which ones you see depends on your workspace role (a read-only member, for example, does not see `copy_gallery_template`). (The stdio package publishes a few more —
 `authenticate`, `download_file`, `download_zip`, `generate_pdf_async`,
 `generate_pdfs_sync` — which only make sense with a local filesystem.)
 
@@ -106,14 +120,18 @@ Ten tools are exposed over HTTP. (The stdio package publishes a few more —
 |---|---|---|
 | `list_templates` | read | Designs already in the caller's workspace (id, name, latest version, thumbnail) |
 | `get_design_parameters` | read | Parameter schema for one design — **always call this before generating** |
-| `generate_pdf_sync` | write | Generate one PDF; returns a download `fileUrl` plus `requestId` / `fileId` |
-| `generate_pdfs_async` | write | Batch-generate; returns a request id and file records |
+| `generate_pdf_sync` | write | Generate one PDF; returns `fileUrl` — a link to the PDF's page in the web app's output history (sign-in required; not a direct download) — plus `requestId` / `fileId` |
+| `generate_pdfs_async` | write | Batch-generate in the background; returns a request id and the output-history page URL. Check progress with `get_generation_status` |
 | `suggest_params` | read | Draft a `params` object from a natural-language brief. Needs an MCP **Sampling**-capable client; without Sampling it returns the schema instead |
 | `search` | read | ChatGPT-connector convention wrapper over `list_templates` (single string arg) |
 | `fetch` | read | ChatGPT-connector convention wrapper over `get_design_parameters` (`"<designId>@<version>"`) |
 | `search_gallery_templates` | read | Search the **public** template gallery by keyword/category. Returns `slug`s, which cannot generate PDFs directly |
 | `get_gallery_template` | read | Full detail of one gallery template by `slug` |
 | `copy_gallery_template` | **write** | Copy a gallery template into the authorized workspace. Returns `designId` + `version` |
+| `get_generation_status` | read | Progress and result of a background generation request, by `requestId` |
+| `get_public_form` | read | Input fields of a public form shared as a `/forms/#` URL, plus a blank `params` object to fill in |
+| `generate_pdf_from_public_form` | **write** | Generate one PDF from a public form URL and values. The PDF and the entered values stay in the form publisher's workspace; returns a download link valid for one hour |
+| `list_public_form_pdfs` | read | PDFs you generated from public forms, with fresh one-hour download links |
 
 `search` / `fetch` are closed-world (`openWorldHint: false`): they read the
 caller's own template catalog and never the web.
@@ -247,7 +265,9 @@ routing failure that never reaches this server. `MCPClient` works.
 |---|---|---|
 | `406` `Client must accept both application/json and text/event-stream` | `Accept` header too narrow | Send `Accept: application/json, text/event-stream` |
 | `401` `invalid_token` on every `tools/call` | No `Authorization` header at all | Send `Authorization: Bearer <token>` |
-| `200`, but the tool result reads *"再認証が必要です: 上流 API が 401"* | The token was sent but is invalid or expired — this path does **not** return HTTP `401` | Refresh with the `refresh_token` grant, or re-run the OAuth flow |
+| `401` `invalid_token` with a token sent | The token has expired or the upstream API rejected it | Refresh with the `refresh_token` grant, or re-run the OAuth flow |
+| `200`, but the tool result reads *"再認証が必要です…"* (re-authentication required) | The upstream API refused the token during the call | Refresh with the `refresh_token` grant, or re-run the OAuth flow |
+| `200`, but only the two gallery tools are listed, or a call returns `Tool <name> disabled` | The token carries no workspace or is not a Re:port Flow access token; the upstream API refused it with `403` or did not answer; or (for `disabled` on a write tool) your workspace role is read-only | Send an access token issued by the OAuth flow. If it already is one, retry later, or ask a workspace admin for an editor role |
 | `invalid_target: resource parameter mismatch (RFC 8707)` | `resource` sent to `/authorize` but not to `/token` | Send the same `resource` to both |
 | `405 Method not allowed` | `GET`/`DELETE` on `/mcp`, or a legacy SSE-only client | Use Streamable HTTP `POST` |
 | `Illegal header value b'Bearer '` (httpx) | Building the header from an unset env var | Only set `Authorization` when a token is present |

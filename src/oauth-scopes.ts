@@ -1,8 +1,5 @@
 import { SUPPORTED_SCOPES } from './config.js';
-import {
-  PUBLIC_CAPABILITIES,
-  requiredCapabilityForTool,
-} from './workspace-permission.js';
+import { requiredCapabilityForTool } from './workspace-permission.js';
 
 /**
  * OAuth scope を MCP クライアントへ伝える口と、足りない scope の補い方 (PRJ-3-2694)。
@@ -31,6 +28,11 @@ import {
  * `allowed_scopes` は `openid profile` になる（`anonymousClientAllowedScopes`）。
  * authorize だけ補うと、そうして登録されたクライアントは認可そのものが 400 になる。
  *
+ * CIMD のクライアント（PRJ-3-3487）は `/register` を通らず、`allowed_scopes` は文書の
+ * `scope` から決まる。`scope` を書かない文書（Claude・ChatGPT）では、reposts-api が
+ * SUPPORTED_SCOPES と同じ 4 つを上限にする（PRJ-3-3486 の `cimdClientAllowedScopes`）ので、
+ * authorize の補完は上限に収まる。
+ *
  * **authorize で補うのは、要求が OIDC の scope（`openid` / `profile`）だけか、
  * 省略・空のときだけ。** MCP サーバーはクライアントの `allowed_scopes` を知らない。
  * ツール用の scope を 1 つでも持つ要求は、その scope で使えるツールが今動いている:
@@ -47,11 +49,13 @@ const TOOL_SCOPES: readonly string[] = [...SUPPORTED_SCOPES];
 
 /**
  * Apps SDK の tool descriptor に載せる security scheme。
- * `noauth` は未認証でも呼べる、`oauth2` は token が要る、を表す。
+ * `oauth2` は token が要る、を表す。
+ *
+ * `noauth`（未認証でも呼べる）は宣言しない (PRJ-3-3341)。HTTP は `tools/call` を
+ * 丸ごと認証で保護しており（http-server.ts の `PROTECTED_METHODS`）、未認証の
+ * 実行は公開ギャラリーのツールでも 401 になる。宣言を実際の動作に合わせる。
  */
-export type ToolSecurityScheme =
-  | { type: 'noauth' }
-  | { type: 'oauth2'; scopes: string[] };
+export type ToolSecurityScheme = { type: 'oauth2'; scopes: string[] };
 
 /**
  * ツールの `securitySchemes`。
@@ -63,17 +67,16 @@ export type ToolSecurityScheme =
  * 分けると、最初に連携したツールの scope しか持たない token ができ、別のツールを
  * 呼ぶたびに再認可が要る。
  *
- * 公開ギャラリーのツール（capability `public`）は未認証でも呼べるので
- * `noauth` を先に置き、連携すると同じ scope で使えることを `oauth2` で示す。
+ * 公開ギャラリーのツール（capability `public`）も `oauth2` だけを宣言する
+ * (PRJ-3-3341)。以前は `noauth` を先に置いていたが、HTTP では未認証の
+ * `tools/call` が 401 になるため、宣言と動作が食い違っていた。capability
+ * `public` は「連携済みならワークスペースのロールを問わず使える」の意味で残る。
+ * 宣言は HTTP だけに付ける（server.ts）ので、stdio の動作は変わらない。
  */
 export const securitySchemesForTool = (name: string): ToolSecurityScheme[] => {
-  const oauth2: ToolSecurityScheme = {
-    type: 'oauth2',
-    scopes: [...TOOL_SCOPES],
-  };
-  return PUBLIC_CAPABILITIES.has(requiredCapabilityForTool(name))
-    ? [{ type: 'noauth' }, oauth2]
-    : [oauth2];
+  // 表に無いツール名はここで throw させる（宣言漏れのまま出荷しない）。
+  requiredCapabilityForTool(name);
+  return [{ type: 'oauth2', scopes: [...TOOL_SCOPES] }];
 };
 
 /**

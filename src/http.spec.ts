@@ -1,8 +1,10 @@
 import {
   fetchJson,
+  fetchJsonConditional,
   fetchJsonWithHeaders,
   fetchBinary,
   fetchBinaryWithHeaders,
+  fetchBinaryWithHeadersUpTo,
   fetchHeadersOnly,
   formatHttpErrorMessage,
   HttpError,
@@ -328,6 +330,97 @@ describe('http/fetchJsonWithHeaders', () => {
   });
 });
 
+describe('http/fetchJsonConditional（PRJ-3-3235）', () => {
+  const ACCESS_URL = 'http://localhost:3000/api/ws-1/design/d1/agent-ops/state';
+  const ID = 'RF_ACCESS_CLIENT_ID';
+  const SECRET = 'RF_ACCESS_CLIENT_SECRET';
+  const saved: Record<string, string | undefined> = {};
+  beforeEach(() => {
+    for (const key of [ID, SECRET]) saved[key] = process.env[key];
+  });
+  afterEach(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const withEtag = (res: Response, etag: string): Response => {
+    (res as unknown as { headers: Headers }).headers = new Headers({
+      ETag: etag,
+    });
+    return res;
+  };
+
+  it('etag を渡すと If-None-Match を付け、200 なら本文と応答の ETag を返す', async () => {
+    mockFetch.mockResolvedValueOnce(withEtag(makeRes({ a: 1 }).res, '"e2"'));
+
+    await expect(
+      fetchJsonConditional('https://x', { headers: { A: '1' } }, '"e1"'),
+    ).resolves.toEqual({ notModified: false, data: { a: 1 }, etag: '"e2"' });
+    const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect(init.headers).toEqual({ A: '1', 'If-None-Match': '"e1"' });
+  });
+
+  it('etag が無ければ If-None-Match を付けない', async () => {
+    mockFetch.mockResolvedValueOnce(makeRes({ a: 1 }).res);
+
+    await fetchJsonConditional('https://x', { headers: { A: '1' } }, null);
+
+    const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect(init.headers).toEqual({ A: '1' });
+  });
+
+  it('304 は本文を読まずに捨て、notModified を返す（失敗として記録しない）', async () => {
+    const { res, cancel } = makeRes(
+      {},
+      {
+        ok: false,
+        status: 304,
+        statusText: 'Not Modified',
+      },
+    );
+    mockFetch.mockResolvedValueOnce(withEtag(res, '"e1"'));
+    const upstream = createInvocationUpstream();
+
+    await expect(
+      runWithInvocationUpstream(upstream, () =>
+        fetchJsonConditional('https://x', {}, '"e1"'),
+      ),
+    ).resolves.toEqual({ notModified: true, etag: '"e1"' });
+    expect(cancel).toHaveBeenCalled();
+    expect(upstream).toMatchObject({ requestCount: 1, failureCount: 0 });
+  });
+
+  it('ETag ヘッダーの無い 304 は送った etag を返す', async () => {
+    mockFetch.mockResolvedValueOnce(
+      makeRes({}, { ok: false, status: 304 }).res,
+    );
+
+    await expect(
+      fetchJsonConditional('https://x', {}, '"e1"'),
+    ).resolves.toEqual({ notModified: true, etag: '"e1"' });
+  });
+
+  it('Access 境界（redirect: manual）でも 304 はリダイレクトの失敗にしない', async () => {
+    process.env[ID] = 'svc-token-id.access';
+    process.env[SECRET] = 'svc-token-secret';
+    const { res } = makeRes({}, { ok: false, status: 304 });
+    mockFetch.mockResolvedValueOnce(withEtag(res, '"e1"'));
+
+    await expect(
+      fetchJsonConditional(ACCESS_URL, {}, '"e1"'),
+    ).resolves.toMatchObject({ notModified: true });
+  });
+
+  it('fetchJson（条件なし）の 304 は従来どおり失敗', async () => {
+    mockFetch.mockResolvedValueOnce(
+      makeRes({}, { ok: false, status: 304, statusText: 'Not Modified' }).res,
+    );
+    await expect(fetchJson('https://x')).rejects.toBeInstanceOf(HttpError);
+  });
+});
+
 describe('http/fetchBinary', () => {
   it('returns the ArrayBuffer on success', async () => {
     mockFetch.mockResolvedValueOnce(makeRes({}).res);
@@ -350,6 +443,101 @@ describe('http/fetchBinaryWithHeaders', () => {
     const { data, headers } = await fetchBinaryWithHeaders('https://x');
     expect(data.byteLength).toEqual(8);
     expect(headers.get('File-URL')).toEqual('https://files.example/x.pdf');
+  });
+});
+
+// PRJ-3-3210: ChatGPT App 経路で同じ生成応答から PDF を受け取る（上限を超えたら読まない）
+describe('http/fetchBinaryWithHeadersUpTo', () => {
+  const streamRes = (
+    chunks: number[],
+    headers: Record<string, string> = {},
+  ) => {
+    const cancel = jest.fn(() => Promise.resolve());
+    let i = 0;
+    const reader = {
+      read: jest.fn(() =>
+        Promise.resolve(
+          i < chunks.length
+            ? { done: false, value: new Uint8Array(chunks[i++]!).fill(7) }
+            : { done: true, value: undefined },
+        ),
+      ),
+      cancel,
+    };
+    const res = {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      arrayBuffer: jest.fn(),
+      headers: new Headers({ 'File-URL': 'https://f/x', ...headers }),
+      body: { getReader: () => reader, cancel },
+    } as unknown as Response;
+    return { res, reader, cancel };
+  };
+
+  it('上限以下なら分割された本文をつなげて返す', async () => {
+    const { res } = streamRes([3, 4]);
+    mockFetch.mockResolvedValueOnce(res);
+    const { data, headers } = await fetchBinaryWithHeadersUpTo(
+      'https://x',
+      {},
+      7,
+    );
+    expect(data?.byteLength).toBe(7);
+    expect(Buffer.from(data!)).toEqual(Buffer.alloc(7, 7));
+    expect(headers.get('File-URL')).toBe('https://f/x');
+  });
+
+  it('読んでいる途中で上限を超えたら読むのをやめ、ヘッダーだけ返す（失敗にしない）', async () => {
+    const { res, reader, cancel } = streamRes([4, 4, 4]);
+    mockFetch.mockResolvedValueOnce(res);
+    const out = await fetchBinaryWithHeadersUpTo('https://x', {}, 7);
+    expect(out.data).toBeUndefined();
+    expect(out.omitted).toBe('too_large');
+    expect(out.headers.get('File-URL')).toBe('https://f/x');
+    expect(reader.read).toHaveBeenCalledTimes(2);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('Content-Length が上限を超えていれば本文を読まない', async () => {
+    const { res, reader, cancel } = streamRes([4], { 'Content-Length': '8' });
+    mockFetch.mockResolvedValueOnce(res);
+    const out = await fetchBinaryWithHeadersUpTo('https://x', {}, 7);
+    expect(out.data).toBeUndefined();
+    expect(out.omitted).toBe('too_large');
+    expect(reader.read).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('本文の読み取りが途中で失敗しても、ヘッダーだけ返して成功にする（生成は済んでいる）', async () => {
+    const { res, reader } = streamRes([4]);
+    reader.read
+      .mockImplementationOnce(() =>
+        Promise.resolve({ done: false, value: new Uint8Array(4) }),
+      )
+      .mockImplementationOnce(() =>
+        Promise.reject(new Error('socket hang up')),
+      );
+    mockFetch.mockResolvedValueOnce(res);
+    const slot = createInvocationUpstream();
+    const out = await runWithInvocationUpstream(slot, () =>
+      fetchBinaryWithHeadersUpTo('https://x', {}, 7),
+    );
+    expect(out.data).toBeUndefined();
+    expect(out.omitted).toBe('unavailable');
+    expect(out.headers.get('File-URL')).toBe('https://f/x');
+    // 呼び出しは成功にするが、上流の失敗としては記録する
+    expect(slot.failureCount).toBe(1);
+  });
+
+  it('non-ok は従来どおり HttpError', async () => {
+    mockFetch.mockResolvedValueOnce(
+      makeRes({ message: 'bad' }, { ok: false, status: 500, statusText: 'ISE' })
+        .res,
+    );
+    await expect(
+      fetchBinaryWithHeadersUpTo('https://x', {}, 7),
+    ).rejects.toBeInstanceOf(HttpError);
   });
 });
 

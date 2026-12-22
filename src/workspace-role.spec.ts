@@ -1,6 +1,8 @@
 import {
   capabilitiesFor,
   clearWorkspaceRoleCache,
+  isExpiredAt,
+  isRejectedTokenResolution,
   parseWorkspaceRole,
   resolveWorkspaceAuthorization,
   resolveWorkspaceRole,
@@ -100,33 +102,33 @@ describe('parseWorkspaceRole のプラン（PRJ-3-2704）', () => {
   it.each([
     [{ planType: '02' }, true],
     [{ planType: '05' }, true],
-    [{ planType: '01' }, false],
+    [{ planType: '01' }, true], // PRJ-3-3298: FREE にも開放
     [{ planType: '99' }, false],
     [{}, false],
     [null, false],
     ['02', false],
-  ])('planType %o → paidPlan %p', (planType, paidPlan) => {
+  ])('planType %o → designEditPlan %p', (planType, designEditPlan) => {
     expect(parseWorkspaceRole(listBody([withPlan(planType)]), WS)).toEqual({
       status: 'resolved',
       role: 'ADMIN',
       workspaceId: WS,
-      paidPlan,
+      designEditPlan,
     });
   });
 
-  it('planType が無い（有効なプラン行が無い）ワークスペースは有料ではない', () => {
+  it('planType が無い（有効なプラン行が無い）ワークスペースは編集を使えない', () => {
     expect(parseWorkspaceRole(listBody([item(WS, '001')]), WS)).toMatchObject({
       status: 'resolved',
-      paidPlan: false,
+      designEditPlan: false,
     });
   });
 
-  it('有料プランの ADMIN だけが編集の capability を持つ', () => {
+  it('有効なプランの ADMIN だけが編集の capability を持つ', () => {
     const paid = capabilitiesFor({
       status: 'resolved',
       role: 'ADMIN',
       workspaceId: WS,
-      paidPlan: true,
+      designEditPlan: true,
     });
     expect(paid.has('workspace.design_edit.read')).toBe(true);
     expect(paid.has('workspace.design_edit.write')).toBe(true);
@@ -134,11 +136,11 @@ describe('parseWorkspaceRole のプラン（PRJ-3-2704）', () => {
       status: 'resolved',
       role: 'ADMIN',
       workspaceId: WS,
-      paidPlan: false,
+      designEditPlan: false,
     });
     expect(free.has('workspace.design_edit.read')).toBe(false);
     expect(free.has('workspace.design_edit.write')).toBe(false);
-    // paidPlan の省略は有料ではない（fail-closed）
+    // designEditPlan の省略は編集を使えない（fail-closed）
     const omitted = capabilitiesFor({
       status: 'resolved',
       role: 'ADMIN',
@@ -154,8 +156,8 @@ describe('parseWorkspaceRole（契約の実行時検証）', () => {
       status: 'resolved',
       role: 'WRITE',
       workspaceId: WS,
-      // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
-      paidPlan: false,
+      // 一覧に planType が無い（有効なプラン行なし）ので編集を使えない（PRJ-3-2704）
+      designEditPlan: false,
     });
   });
 
@@ -180,8 +182,8 @@ describe('parseWorkspaceRole（契約の実行時検証）', () => {
       status: 'resolved',
       role: 'READ',
       workspaceId: WS,
-      // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
-      paidPlan: false,
+      // 一覧に planType が無い（有効なプラン行なし）ので編集を使えない（PRJ-3-2704）
+      designEditPlan: false,
     });
   });
 
@@ -231,8 +233,8 @@ describe('parseWorkspaceRole（契約の実行時検証）', () => {
       status: 'resolved',
       role: 'UNKNOWN',
       workspaceId: WS,
-      // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
-      paidPlan: false,
+      // 一覧に planType が無い（有効なプラン行なし）ので編集を使えない（PRJ-3-2704）
+      designEditPlan: false,
     });
   });
 });
@@ -243,9 +245,19 @@ describe('capabilitiesFor（解決できなければ public のみ）', () => {
     [{ status: 'forbidden', reason: 'upstream-403' }],
     [{ status: 'unavailable', reason: 'upstream-503' }],
     [{ status: 'resolved', role: 'UNKNOWN', workspaceId: WS }],
-    [{ status: 'resolved', role: 'UNREAD', workspaceId: WS }],
   ] as Array<[RoleResolution]>)('%o → public のみ', (resolution) => {
     expect([...capabilitiesFor(resolution)]).toEqual([...PUBLIC_CAPABILITIES]);
+  });
+
+  // 仕様変更 (PRJ-3-3505): ログイン済みの UNREAD は公開フォームを実行できる
+  it('resolved + UNREAD は public と authenticated だけ', () => {
+    expect([
+      ...capabilitiesFor({
+        status: 'resolved',
+        role: 'UNREAD',
+        workspaceId: WS,
+      }),
+    ]).toEqual(['public', 'authenticated']);
   });
 
   it('resolved + READ は workspace.read / workspace.generate を含む', () => {
@@ -283,8 +295,8 @@ describe('HTTP モードは stdio のトークンストアへ落ちない', () =
       status: 'resolved',
       role: 'READ',
       workspaceId: WS,
-      // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
-      paidPlan: false,
+      // 一覧に planType が無い（有効なプラン行なし）ので編集を使えない（PRJ-3-2704）
+      designEditPlan: false,
     });
   });
 
@@ -307,8 +319,8 @@ describe('resolveWorkspaceRole（上流エラーの分類）', () => {
       status: 'resolved',
       role: 'ADMIN',
       workspaceId: WS,
-      // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
-      paidPlan: false,
+      // 一覧に planType が無い（有効なプラン行なし）ので編集を使えない（PRJ-3-2704）
+      designEditPlan: false,
     });
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
@@ -407,8 +419,8 @@ describe('キャッシュ（ST-1 判断4: 5 分 / token 単位 / 単一フライ
       status: 'resolved',
       role: 'WRITE',
       workspaceId: WS,
-      // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
-      paidPlan: false,
+      // 一覧に planType が無い（有効なプラン行なし）ので編集を使えない（PRJ-3-2704）
+      designEditPlan: false,
     });
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
@@ -467,8 +479,8 @@ describe('キャッシュ（ST-1 判断4: 5 分 / token 単位 / 単一フライ
         status: 'resolved',
         role: 'ADMIN',
         workspaceId: WS,
-        // 一覧に planType が無い（有効なプラン行なし）ので有料ではない（PRJ-3-2704）
-        paidPlan: false,
+        // 一覧に planType が無い（有効なプラン行なし）ので編集を使えない（PRJ-3-2704）
+        designEditPlan: false,
       });
     }
   });
@@ -491,7 +503,7 @@ describe('キャッシュ（ST-1 判断4: 5 分 / token 単位 / 単一フライ
       status: 'resolved',
       role: 'ADMIN',
       workspaceId: WS,
-      paidPlan: false,
+      designEditPlan: false,
     });
   });
 
@@ -649,7 +661,7 @@ describe('キャッシュ（ST-1 判断4: 5 分 / token 単位 / 単一フライ
       status: 'resolved',
       role: 'READ',
       workspaceId: 'ws-2',
-      paidPlan: false,
+      designEditPlan: false,
     });
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
@@ -676,7 +688,7 @@ describe('resolveWorkspaceAuthorization', () => {
       status: 'resolved',
       role: 'READ',
       workspaceId: WS,
-      paidPlan: false,
+      designEditPlan: false,
     });
     expect(capabilities.has('workspace.generate')).toBe(true);
     expect(capabilities.has('workspace.write')).toBe(false);
@@ -690,5 +702,110 @@ describe('resolveWorkspaceAuthorization', () => {
 
     expect(resolution.status).toBe('unavailable');
     expect([...capabilities]).toEqual([...PUBLIC_CAPABILITIES]);
+  });
+});
+
+/** `exp` クレームつきの JWT（署名は検証されない）。 */
+const tokenWithExp = (workspaceId: string, exp: unknown): string => {
+  const payload = Buffer.from(
+    JSON.stringify({ workspace_id: workspaceId, exp }),
+    'utf8',
+  ).toString('base64url');
+  return `header.${payload}.signature`;
+};
+
+describe('期限切れトークンでは上流へ問い合わせない（PRJ-3-3360）', () => {
+  const nowSeconds = (): number => Math.floor(Date.now() / 1000);
+
+  it('exp が過去 → unauthenticated (token-expired)、上流は叩かない', async () => {
+    getAuthHeaders.mockResolvedValue({
+      Authorization: `Bearer ${tokenWithExp(WS, nowSeconds() - 60)}`,
+    });
+
+    expect(await resolveWorkspaceRole('stdio')).toEqual({
+      status: 'unauthenticated',
+      reason: 'token-expired',
+    });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('exp が未来 → 従来どおり上流に聞く', async () => {
+    getAuthHeaders.mockResolvedValue({
+      Authorization: `Bearer ${tokenWithExp(WS, nowSeconds() + 3600)}`,
+    });
+    mockFetch.mockResolvedValue(jsonResponse(200, listBody([item(WS, '001')])));
+
+    expect((await resolveWorkspaceRole('stdio')).status).toBe('resolved');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('exp が数値でない → 期限が分からないので上流に判断させる', async () => {
+    getAuthHeaders.mockResolvedValue({
+      Authorization: `Bearer ${tokenWithExp(WS, 'soon')}`,
+    });
+    mockFetch.mockResolvedValue(jsonResponse(401, { message: 'jwt expired' }));
+
+    expect(await resolveWorkspaceRole('stdio')).toEqual({
+      status: 'unauthenticated',
+      reason: 'upstream-401',
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('キャッシュ済みのトークンも、TTL 内に期限が来たらキャッシュを返さない', async () => {
+    jest.useFakeTimers();
+    try {
+      const exp = nowSeconds() + 60;
+      getAuthHeaders.mockResolvedValue({
+        Authorization: `Bearer ${tokenWithExp(WS, exp)}`,
+      });
+      mockFetch.mockResolvedValue(
+        jsonResponse(200, listBody([item(WS, '001')])),
+      );
+
+      expect((await resolveWorkspaceRole('stdio')).status).toBe('resolved');
+      // TTL (5 分) より前、exp (60 秒後) + 余裕 (30 秒) より後。
+      jest.setSystemTime(exp * 1000 + 31_000);
+
+      expect(await resolveWorkspaceRole('stdio')).toEqual({
+        status: 'unauthenticated',
+        reason: 'token-expired',
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('isExpiredAt', () => {
+  // 余裕 (TOKEN_EXPIRY_LEEWAY_MS = 30 秒) を過ぎてから期限切れにする。
+  it.each([
+    [969, 1_000_000, true],
+    [970, 1_000_000, true], // exp + 余裕 ちょうど
+    [971, 1_000_000, false], // exp は過ぎたが余裕の内 → 上流に判断させる
+    [1_000, 1_000_000, false],
+    [undefined, 1_000_000, false],
+    ['999', 1_000_000, false],
+    [Number.NaN, 1_000_000, false],
+    [Number.NEGATIVE_INFINITY, 1_000_000, false],
+  ])('exp=%p now=%p → %p', (exp, now, expected) => {
+    expect(isExpiredAt(exp, now)).toBe(expected);
+  });
+});
+
+describe('isRejectedTokenResolution', () => {
+  it.each<[RoleResolution, boolean]>([
+    [{ status: 'unauthenticated', reason: 'token-expired' }, true],
+    [{ status: 'unauthenticated', reason: 'upstream-401' }, true],
+    // 上流が拒否したとは限らないものは、従来どおり公開ツールで応答する。
+    [{ status: 'unauthenticated', reason: 'no-workspace-claim' }, false],
+    [{ status: 'unauthenticated', reason: 'no-bearer' }, false],
+    [{ status: 'unauthenticated', reason: 'auth-required' }, false],
+    [{ status: 'forbidden', reason: 'upstream-403' }, false],
+    [{ status: 'unavailable', reason: 'upstream-401' }, false],
+    [{ status: 'resolved', role: 'READ', workspaceId: WS }, false],
+  ])('%j → %p', (resolution, expected) => {
+    expect(isRejectedTokenResolution(resolution)).toBe(expected);
   });
 });

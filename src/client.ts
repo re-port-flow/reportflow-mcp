@@ -3,6 +3,7 @@ import {
   fetchJsonWithHeaders,
   fetchBinary,
   fetchBinaryWithHeaders,
+  fetchBinaryWithHeadersUpTo,
   fetchHeadersOnly,
 } from './http.js';
 import { requestWithAuth } from './auth.js';
@@ -132,7 +133,8 @@ export const getDesignParameters = async (
 /**
  * generate_pdf_sync の結果。
  * - data    : PDF バイト列 (stdio モードで saveTempFile に渡す)。HTTP モード (skipSave)
- *             では本文を取得しないため undefined。
+ *             では本文を取得しないため undefined。例外は readBodyUpTo を指定し、本文が
+ *             その大きさ以下だったとき (ChatGPT App 経路。PRJ-3-3210)。
  * - filePath: stdio モードで saveTempFile した場合の絶対パス。HTTP モードでは undefined。
  * - fileUrl : content-service の sync エンドポイントが返す `File-URL` ヘッダー。
  *             Web アプリの**出力履歴画面**の URL
@@ -146,6 +148,10 @@ export const getDesignParameters = async (
  */
 export type GeneratePdfSyncResult = {
   data?: ArrayBuffer;
+  /** `X-File-Mapping` の最初の要素の fileName（サーバーが付けた出力ファイル名） */
+  fileName?: string;
+  /** readBodyUpTo を指定して本文を返さなかったときの理由（上限超過 / 読み取りの失敗） */
+  bodyOmitted?: 'too_large' | 'unavailable';
   filePath?: string;
   fileUrl?: string;
   requestId?: string;
@@ -186,6 +192,12 @@ export const generatePdfSync = async (body: {
   /** true なら outputDir 指定の有無に関わらず保存しない (HTTP モード) */
   skipSave?: boolean;
   /**
+   * skipSave のとき、PDF 本文がこのバイト数以下なら同じ応答から本文も受け取って
+   * `data` に入れる (PRJ-3-3210。ChatGPT App 経路でウィジェットから保存させるため)。
+   * 超えるとき・未指定のときは従来どおりヘッダーだけ使う。生成をやり直さない。
+   */
+  readBodyUpTo?: number;
+  /**
    * `outputDir` を許可するルート集合 (MCP Roots 由来)。`saveTempFile` で
    * 検証に使う。stdio モードの呼び出し側 (server.ts) で `resolveAllowedRoots`
    * の結果を渡す。未指定なら `safe-paths.ts` の安全なデフォルトにフォールバック。
@@ -193,7 +205,7 @@ export const generatePdfSync = async (body: {
   allowedRoots?: string[];
 }): Promise<GeneratePdfSyncResult> => {
   const url = new URL('/v1/file/sync/single', getBaseUrl());
-  const { outputDir, skipSave, allowedRoots, ...payload } = body;
+  const { outputDir, skipSave, readBodyUpTo, allowedRoots, ...payload } = body;
   const requestInit = (
     headers: Record<string, string>,
   ): RequestInit & { timeoutMs: number } => ({
@@ -203,6 +215,26 @@ export const generatePdfSync = async (body: {
     timeoutMs: SYNC_GENERATION_TIMEOUT_MS,
   });
 
+  // HTTP モードで readBodyUpTo を指定した ChatGPT App 経路 (PRJ-3-3210): 同じ応答から、
+  // 上限以下の PDF 本文だけを受け取る (生成はやり直さない)。
+  if (skipSave && readBodyUpTo != null) {
+    const { data, headers, omitted } = await requestWithAuth((authHeaders) =>
+      fetchBinaryWithHeadersUpTo(
+        url.toString(),
+        requestInit(authHeaders),
+        readBodyUpTo,
+      ),
+    );
+    const mapping = parseFileMapping(headers.get('X-File-Mapping'))[0];
+    return {
+      ...(data ? { data } : {}),
+      ...(omitted ? { bodyOmitted: omitted } : {}),
+      fileUrl: headers.get('File-URL') ?? undefined,
+      requestId: headers.get('Request-Id') ?? undefined,
+      fileId: mapping?.fileId,
+      fileName: mapping?.fileName,
+    };
+  }
   // HTTP モード (skipSave): fileUrl だけ使うので PDF 本文はダウンロードしない。
   // sync エンドポイントはメタ情報をレスポンスヘッダーで返すため、ヘッダーのみ取得する。
   if (skipSave) {
