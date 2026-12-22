@@ -60,10 +60,10 @@ walks the OAuth flow: [`examples/`](./examples/).
 | Call | No `Authorization` header |
 |---|---|
 | `initialize` | ✅ 200 |
-| `tools/list` | ✅ 200 — all 10 tools, with full schemas |
+| `tools/list` | ✅ 200 — only the two public-gallery tools (`search_gallery_templates`, `get_gallery_template`); the 14 general-purpose tools appear after sign-in |
 | `tools/call` (**any** tool) | ❌ `401` `invalid_token` |
 
-So an agent can connect and discover the toolset with no credentials, but
+So an agent can connect and see the public-gallery tools with no credentials, but
 cannot execute anything. The `401` carries the RFC 9728 discovery header:
 
 ```

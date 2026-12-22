@@ -229,14 +229,16 @@ https://mcp.re-port-flow.com/mcp
 ```
 
 - **[agents.md](./agents.md)** — the agent-facing guide: transport details, the
-  ten HTTP tools, the OAuth flow, model selection, and the rules an agent has to
+  HTTP tools, the OAuth flow, model selection, and the rules an agent has to
   follow (never invent business data; `copy_gallery_template` is not idempotent;
   `passthrough` values end up in the PDF's metadata).
 - **[examples/](./examples/)** — runnable Python, JavaScript and curl clients,
   plus a script that walks the OAuth flow and prints an access token.
 
-`initialize` and `tools/list` work without credentials, so you can discover the
-toolset before wiring up authentication. Every `tools/call` needs a Bearer token.
+`initialize` and `tools/list` work without credentials, but without a token
+`tools/list` returns only the two public-gallery tools (`search_gallery_templates`,
+`get_gallery_template`). After sign-in it returns the 14 general-purpose HTTP
+tools. Every `tools/call` needs a Bearer token.
 
 ### Hugging Face
 
