@@ -74,31 +74,30 @@ WWW-Authenticate: Bearer realm="reportflow-mcp",
 ### The header is required; its value is only checked downstream
 
 That `401` is raised by the endpoint's own gate, which looks for a Bearer
-header and does not verify it. What happens next depends on the tool
-(measured against production on 2026-08-30 with a deliberately invalid token):
+header and does not verify it. The value is then used to resolve the caller's
+workspace role, and the tool list is built from that role. A token that cannot
+be resolved is treated like no token. Measured against production on
+2026-12-22 with a deliberately invalid token:
 
-| `tools/call` with a **bad** token | Result |
+| Call with a **bad** token | Result |
 |---|---|
-| `search_gallery_templates`, `get_gallery_template` | `200` and real data — the public gallery API behind them takes no credentials, so any string gets you in |
-| every workspace tool (`list_templates`, `generate_pdf_sync`, …) | `200` at the HTTP layer, but the JSON-RPC result is a tool error: *"再認証が必要です: 上流 API が 401"* (re-authentication required) |
+| `tools/list` | `200`, but only the two public-gallery tools — the same list as with no token |
+| `tools/call` `search_gallery_templates` / `get_gallery_template` | `200` and real data — the public gallery API behind them takes no credentials |
+| `tools/call` any workspace tool (`list_templates`, `generate_pdf_sync`, …) | `200` at the HTTP layer, but the JSON-RPC response is an error: `Tool list_templates disabled` |
 
 Two consequences worth building around:
 
-- **A gallery call is not proof of a token.** Neither is `tools/list`, which
-  never looks at the header at all. To find out whether a token is good, call a
-  workspace tool — `list_templates` is read-only and the cheapest of them.
-- **An expired token does not resurface as an HTTP `401`.** It comes back as a
-  successful response carrying a tool error, so a client that only branches on
+- **A gallery call is not proof of a token.** What does tell you is
+  `tools/list`: if it shows only the two gallery tools, the token was not
+  accepted. A successful `list_templates` call (read-only, the cheapest
+  workspace tool) confirms it.
+- **A rejected token does not always resurface as an HTTP `401`.** It can come
+  back as a `200` carrying a JSON-RPC error, so a client that only branches on
   the status code will read a dead token as a working one. Inspect the result.
-
-This also explains a discrepancy in the tool descriptions: the gallery tools say
-they need no authentication. That is true of the REST API underneath them, and
-almost true here — you still have to send *some* Bearer header to get past the
-endpoint gate.
 
 ## Tools
 
-Ten tools are exposed over HTTP. (The stdio package publishes a few more —
+Fourteen tools are exposed over HTTP to a signed-in caller. (The stdio package publishes a few more —
 `authenticate`, `download_file`, `download_zip`, `generate_pdf_async`,
 `generate_pdfs_sync` — which only make sense with a local filesystem.)
 
@@ -114,6 +113,10 @@ Ten tools are exposed over HTTP. (The stdio package publishes a few more —
 | `search_gallery_templates` | read | Search the **public** template gallery by keyword/category. Returns `slug`s, which cannot generate PDFs directly |
 | `get_gallery_template` | read | Full detail of one gallery template by `slug` |
 | `copy_gallery_template` | **write** | Copy a gallery template into the authorized workspace. Returns `designId` + `version` |
+| `get_generation_status` | read | Progress and result of a background generation request, by `requestId` |
+| `get_public_form` | read | Input fields of a public form shared as a `/forms/#` URL, plus a blank `params` object to fill in |
+| `generate_pdf_from_public_form` | **write** | Generate one PDF from a public form URL and values. The PDF and the entered values stay in the form publisher's workspace; returns a download link valid for one hour |
+| `list_public_form_pdfs` | read | PDFs you generated from public forms, with fresh one-hour download links |
 
 `search` / `fetch` are closed-world (`openWorldHint: false`): they read the
 caller's own template catalog and never the web.
